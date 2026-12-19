@@ -1,6 +1,6 @@
 # MyAgentMind
 
-MyAgentMind 是一个多账号 AI 应用平台，包含 QX 客服智能对话、企业知识助手和用量看板。它保留完整的前端交互、流式模型调用、缓存、SQLite/JSON 持久化和 Docker 运行方式。
+MyAgentMind 是一个多账号 AI 应用平台，包含 QX 客服智能对话、个人知识库、比价多 Agent 和用量看板。它保留完整的前端交互、流式模型调用、缓存、SQLite/JSON 持久化和 Docker 运行方式。
 
 ## 当前范围
 
@@ -8,7 +8,7 @@ MyAgentMind 是一个多账号 AI 应用平台，包含 QX 客服智能对话、
 | --- | --- | --- |
 | 智能对话 | `/chat` | QX客服、LangChain 工具、RAG、LangGraph 售后退款与人工审批 |
 | 比价助手 | `/price-compare` | 比价 / 查库 / 报告三 Agent、黑板多跳、价格历史、待审工单、链路回放 |
-| 企业知识助手 | `/knowledge` | 文件/正文入库、版本过滤、混合检索、RRF、重排、引用、Trace、LangGraph 多跳 |
+| 个人知识库 | `/knowledge` | 个人文档/正文入库、版本过滤、混合检索、RRF、重排、引用、Trace、LangGraph 多跳 |
 | 文件提取 | `/file-extract` | PDF/DOCX/图片解析、提示词库、字段 JSON 提取、全链路日志 |
 | 用量看板 | `/monitor` | Token、费用、延迟、7 日趋势、预算与调用明细 |
 | 账户设置 | `/settings` | 注册登录、聊天模型、Embedding、Reranker 三套独立配置 |
@@ -33,6 +33,7 @@ MyAgentMind 是一个多账号 AI 应用平台，包含 QX 客服智能对话、
 - `workmind.db`：SQLite 数据库，保存知识文档、Chunk、RAG Trace、QX Trace 和人设；旧版通用客服的 `cs_*` 表仅作为历史数据保留
 - `workmind.db` 同时保存 QX 客服账号级历史会话 `qx_chat_sessions` 与消息 `qx_chat_messages`
 - `workmind.db` 还包含比价模块的三平台商品表、价格历史、黑板 `agent_context`、审核工单、操作审计和 `trace_log`
+- `workmind.db` 同时保存比价助手历史对话 `price_chat_sessions` 与 `price_chat_messages`，恢复时保留完整结构化结果、报告、Trace ID 和工单信息
 - `workmind.db` 同时保存文件提示词元信息 `user_prompt_library` 与链路日志 `file_extract_log`
 - `prompt-library/{userId}/prompt-{id}.txt`：账号隔离的文件提取提示词正文
 - `monitor.json`：模型调用与每日预算
@@ -49,9 +50,9 @@ MyAgentMind 是一个多账号 AI 应用平台，包含 QX 客服智能对话、
 
 模型名称支持手动填写，也可以点击“获取模型”。后端会使用当前账号的 API Key 请求兼容接口的 `/models`，列出服务商返回的可用模型；如果服务商不支持该接口，仍可手动输入模型名称。
 
-聊天模型 API Key 与 Embedding API Key 完全分开，互不复用。知识助手和 QX 客服共用当前账号的 Embedding 配置：填写 Embedding Base URL、模型名称和独立 API Key 并开启“个人 Embedding”后调用 OpenAI 兼容 `/embeddings` 接口；关闭开关时即使保留云端配置也固定使用本地哈希向量。配置不完整或调用失败时同样自动回退本地，rerank 仍使用本地规则。
+聊天模型 API Key 与 Embedding API Key 完全分开，互不复用。个人知识库和 QX 客服共用当前账号的 Embedding 配置：填写 Embedding Base URL、模型名称和独立 API Key 并开启“个人 Embedding”后调用 OpenAI 兼容 `/embeddings` 接口；关闭开关时即使保留云端配置也固定使用本地哈希向量。配置不完整或调用失败时同样自动回退本地，rerank 仍使用本地规则。
 
-Reranker 同样独立配置 Base URL、模型名称和 API Key，并提供“个人 Reranker”开关。开启后知识助手与 QX 客服会把初召回候选发送到兼容的 `/rerank` 接口重新排序；未配置、关闭开关或调用失败时自动回退现有本地重排规则。聊天、Embedding、Reranker 三套凭据互不复用。
+Reranker 同样独立配置 Base URL、模型名称和 API Key，并提供“个人 Reranker”开关。开启后个人知识库与 QX 客服会把初召回候选发送到兼容的 `/rerank` 接口重新排序；未配置、关闭开关或调用失败时自动回退现有本地重排规则。聊天、Embedding、Reranker 三套凭据互不复用。
 
 账号隔离由后端执行，接口不接受前端传入的用户 ID：
 
@@ -86,13 +87,20 @@ Reranker 同样独立配置 Base URL、模型名称和 API Key，并提供“个
 ## 比价多 Agent
 
 - 页面路径：`/price-compare`，复用当前登录账号与后端 Bearer 鉴权。
-- 一个规则优先的编排层协调比价 Agent、查库 Agent 和报告 Agent，三个 Agent 只通过黑板共享数据。
+- 使用 LangGraph StateGraph 实现 Supervisor 模式：输入先进入主 Agent，主 Agent 根据意图选择比价、查库、价格历史、历史回忆、报告或人工确认子 Agent；子 Agent 执行后回到主 Agent，由主 Agent 根据执行历史决定继续循环还是输出最终结果。三个业务 Agent 只通过黑板共享数据。
+- 没有比价、查库、报告或历史诉求时，主 Agent 会路由到聊天 Agent；聊天 Agent 使用当前账号模型并结合最近对话回答，不编造价格、销量和库存。指代型追问（如“比较一下哪个更划算”）复用黑板已有结果进入报告 Agent，不重新取数。
+- 比价页左侧提供账号级历史对话；刷新或重新登录后自动恢复最近会话，支持切换、继续追问和删除，并继续使用同一个 `session_id` 读取黑板上下文。
+- 接入当前账号的聊天模型：模型负责路由判断、自然语言到结构化查库条件解析、报告表达润色；模型未配置、超时或输出非法时自动回退规则。路由、条件解析、报告润色分别按对应 Agent 记录到用量看板。
+- 模型调用按 Agent 分开记录 Trace 与用量：主 Agent、查库 Agent、报告 Agent 的模型输入、原始输出、校验结果、Token 和耗时合并到对应高层节点；监控分类分别为主 Agent、查库 Agent、报告 Agent。
+- 查库 Agent 只接受模型输出的结构化条件，SQL 仍由白名单表和列模板生成并使用绑定参数，不执行模型自由生成的 SQL。
+- 报告先由确定性模板生成，模型只能润色表达；系统会校验四个固定标题和所有数字，模型引入模板外数字时自动回退模板报告。
 - 比价 Agent 并发检索淘宝、拼多多、京东三平台（当前为明确标注的演示连接器），做商品名归一、min-max 归一、综合分排序并写入账号自己的商品表。
 - 查库 Agent 支持平台、价格、评分、销量、条数、排序和时间条件，使用白名单表/列与绑定参数生成 SQL；缺参或 OR 歧义会先追问。
+- CRUD 全链路均已覆盖：Read 支持条件查询、统计和按记录 ID 查询；Create、Update、Delete 的输入均经过 Pydantic 校验并进入人工确认，Update/Delete 同时支持单条 ID 和批量条件，Update 可修改名称、价格、店铺、销量、评分、链接和关键词。
 - 报告 Agent 只读取黑板或当前批次数据，生成结论、对比、建议、风险四段内容；`把这些分析一下` 不再触发比价或查库。
 - 价格变化写入 `goods_price_history`；写操作不直接执行，先进入 `goods_audit_task`，审核通过后才执行并写 `op_log`。
 - 黑板 `agent_context` 按账号+会话保存，内存一级缓存 + 数据库兜底，保留最近 8 批、60 分钟过期。
-- 每次请求生成 `price-*` Trace ID，并逐节点写入 `trace_log`；页面右侧支持按 Trace ID 回放和查看最近链路。
+- 每次请求生成 `price-*` Trace ID，但只记录高层节点：`http.request → main_agent.decision → 子 Agent run → main_agent.decision → output.response`。每个节点的模型输入输出放在该节点内部，不再为 `start / platform / persist / done` 等内部步骤单独写节点。完整链路统一进入现有 `/traces` 查询页。
 
 ## 文件提取
 
@@ -106,7 +114,7 @@ Reranker 同样独立配置 Base URL、模型名称和 API Key，并提供“个
 - `file_extract_log` 保存解析、提示词生成、字段提取和错误步骤的完整公开输入输出。
 - 结果中的 Trace ID 可跳转到页面内“提取日志”查询。
 
-## 企业知识助手
+## 个人知识库
 
 - 文档、Chunk、索引和 Trace 都按 `user_id` 隔离。
 - 支持粘贴正文或上传 TXT、Markdown、CSV、PDF。
@@ -116,6 +124,7 @@ Reranker 同样独立配置 Base URL、模型名称和 API Key，并提供“个
 - 检索前过滤账号、状态和生效时间，旧版本文档不参与召回。
 - LangGraph 编排 Query Rewrite、Retrieve、Rerank、多跳判断和 Answer。
 - 回答返回引用、章节、版本、分数和每一步 Trace；证据不足时明确拒绝编造。
+- `rag_traces` 已接入统一 `/traces` 查询页，支持按当前账号查看、按 Trace ID 回放；知识页回复和执行面板都可直接跳转完整 Trace。
 
 旧版通用智能客服已下线，代码与设计逻辑归档在 `archive/customer-service-v1/`，运行环境不再注册 `/customer-service` 页面或 `/api/customer-service/*` 接口。
 

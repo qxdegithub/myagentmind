@@ -271,6 +271,7 @@ def init_database() -> None:
             CREATE TABLE IF NOT EXISTS goods_audit_task (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 op_user_id TEXT NOT NULL,
+                trace_id TEXT NOT NULL DEFAULT '',
                 action TEXT NOT NULL,
                 platform TEXT NOT NULL,
                 raw_text TEXT NOT NULL,
@@ -304,6 +305,32 @@ def init_database() -> None:
 
             CREATE INDEX IF NOT EXISTS idx_op_log_user_created
             ON op_log (user_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS price_chat_sessions (
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, session_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_price_chat_sessions_user_updated
+            ON price_chat_sessions (user_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS price_chat_messages (
+                id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                response_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_price_chat_messages_session
+            ON price_chat_messages (user_id, session_id, created_at);
 
             CREATE TABLE IF NOT EXISTS user_prompt_library (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -364,6 +391,15 @@ def init_database() -> None:
             connection.execute(
                 "ALTER TABLE knowledge_chunks ADD COLUMN embedding_dimension "
                 "INTEGER NOT NULL DEFAULT 128"
+            )
+        audit_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(goods_audit_task)")
+        }
+        if "trace_id" not in audit_columns:
+            connection.execute(
+                "ALTER TABLE goods_audit_task ADD COLUMN trace_id "
+                "TEXT NOT NULL DEFAULT ''"
             )
         old_file_log = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contract_extract_log'"

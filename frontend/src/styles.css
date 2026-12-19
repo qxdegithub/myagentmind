@@ -5437,6 +5437,19 @@ textarea.input {
   margin: 3px 0;
 }
 
+.knowledge-full-trace-link {
+  display: inline-block;
+  margin-top: 8px;
+  color: var(--primary);
+  font-size: 9px;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.knowledge-full-trace-link:hover {
+  text-decoration: underline;
+}
+
 .knowledge-composer {
   display: flex;
   align-items: flex-end;
@@ -5471,6 +5484,23 @@ textarea.input {
   color: var(--text-2);
   font-size: 11px;
   line-height: 1.55;
+}
+
+.knowledge-trace-id-link {
+  display: block;
+  margin: 4px 0 10px;
+  overflow: hidden;
+  color: var(--primary);
+  font-family: var(--mono);
+  font-size: 9px;
+  font-weight: 700;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.knowledge-trace-id-link:hover {
+  text-decoration: underline;
 }
 
 .trace-steps {
@@ -5765,7 +5795,13 @@ textarea.input {
   font-size: 13px;
 }
 
-.xz-history-heading > small {
+.xz-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.xz-history-actions > small {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -6690,6 +6726,7 @@ textarea.input {
 }
 
 .trace-summary-grid div {
+  max-width: 100%;
   padding: 4px 7px;
   border-radius: 6px;
   background: var(--surface-2);
@@ -6704,6 +6741,10 @@ textarea.input {
 .trace-summary-grid span {
   margin-right: 4px;
   color: var(--muted);
+}
+
+.trace-summary-grid strong {
+  overflow-wrap: anywhere;
 }
 
 .trace-timeline details {
@@ -7455,10 +7496,155 @@ textarea.input {
 /* Price comparison multi-agent workspace */
 .price-page {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: 175px minmax(0, 1fr) 280px;
   height: 100%;
   overflow: hidden;
   background: var(--bg);
+}
+
+.price-history {
+  display: flex;
+  min-width: 0;
+  min-height: 0;
+  flex-direction: column;
+  border-right: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.price-history-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 52px;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.price-history-heading span {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--primary);
+  font-size: 8px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+}
+
+.price-history-heading strong {
+  display: block;
+  margin-top: 2px;
+  font-size: 12px;
+}
+
+.price-history-actions {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.price-history-actions > small {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 21px;
+  height: 21px;
+  border-radius: 999px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  font-size: 8px;
+  font-weight: 800;
+}
+
+.price-history-list {
+  flex: 1;
+  min-height: 0;
+  padding: 7px;
+  overflow-y: auto;
+}
+
+.price-history-list article {
+  display: flex;
+  align-items: flex-start;
+  margin-bottom: 5px;
+  border: 1px solid transparent;
+  border-radius: 9px;
+  background: var(--surface-2);
+}
+
+.price-history-list article:hover,
+.price-history-list article.active {
+  border-color: color-mix(in srgb, var(--primary) 35%, var(--border));
+  background: var(--primary-soft);
+}
+
+.price-history-open {
+  min-width: 0;
+  flex: 1;
+  padding: 7px 8px;
+  border: 0;
+  color: var(--text);
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+
+.price-history-open:disabled {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.price-history-open strong,
+.price-history-open small,
+.price-history-open span {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.price-history-open strong {
+  font-size: 9px;
+}
+
+.price-history-open small {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 7px;
+}
+
+.price-history-open span {
+  margin-top: 3px;
+  color: var(--text-2);
+  font-size: 8px;
+}
+
+.price-history-delete {
+  flex: 0 0 auto;
+  margin: 4px 3px 0 0;
+  opacity: 0.5;
+}
+
+.price-history-delete:hover {
+  color: var(--danger);
+  opacity: 1;
+}
+
+.price-history-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-direction: column;
+  gap: 6px;
+  padding: 20px 8px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.price-history-empty p {
+  margin: 0;
+  font-size: 8px;
+  line-height: 1.55;
 }
 
 .price-main {
@@ -7507,6 +7693,10 @@ textarea.input {
   color: #b45309 !important;
   background: #fef3c7;
   letter-spacing: 0 !important;
+}
+
+.price-welcome-badge {
+  margin-bottom: 14px;
 }
 
 .price-messages {
@@ -7599,12 +7789,14 @@ textarea.input {
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  max-width: 96%;
+  width: 100%;
+  max-width: 100%;
 }
 
 .price-message.user {
   align-self: flex-end;
   flex-direction: row-reverse;
+  max-width: 88%;
 }
 
 .price-message-role {
@@ -7636,6 +7828,7 @@ textarea.input {
 
 .price-assistant-card {
   min-width: 0;
+  width: 100%;
   flex: 1;
   padding: 13px;
   border: 1px solid var(--border);
@@ -7676,7 +7869,8 @@ textarea.input {
 }
 
 .price-status.ok,
-.price-status.pending_approval {
+.price-status.pending_approval,
+.price-status.awaiting_human_approval {
   color: #047857;
   background: #d1fae5;
 }
@@ -7692,6 +7886,21 @@ textarea.input {
   color: var(--muted);
   font-family: var(--mono);
   font-size: 8px;
+}
+
+.price-trace-code-link {
+  margin-left: auto;
+  overflow: hidden;
+  color: var(--primary);
+  font-family: var(--mono);
+  font-size: 8px;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.price-trace-code-link:hover {
+  text-decoration: underline;
 }
 
 .price-response-message {
@@ -7749,6 +7958,21 @@ textarea.input {
   margin-top: 10px;
 }
 
+.price-count-result {
+  margin-top: 10px;
+  padding: 12px;
+  border: 1px solid color-mix(in srgb, var(--primary) 28%, var(--border));
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--primary) 5%, var(--surface));
+}
+
+.price-count-result > strong {
+  display: block;
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
 .price-platform-groups h4 {
   margin: 0 0 5px;
   color: var(--text-2);
@@ -7765,7 +7989,8 @@ textarea.input {
 
 .price-table {
   width: 100%;
-  min-width: 690px;
+  min-width: 460px;
+  table-layout: fixed;
   border-collapse: collapse;
   font-size: 9px;
 }
@@ -7775,7 +8000,7 @@ textarea.input {
   padding: 6px 7px;
   border-bottom: 1px solid var(--border-soft);
   text-align: left;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .price-table th {
@@ -7796,6 +8021,38 @@ textarea.input {
 .price-table td.up {
   color: #b91c1c;
   font-weight: 700;
+}
+
+.price-table td.numeric {
+  text-align: right;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.price-product-cell strong,
+.price-product-cell small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.price-product-cell strong {
+  font-size: 9px;
+  line-height: 1.4;
+}
+
+.price-product-cell small {
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 7px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.price-shop-cell {
+  overflow: hidden !important;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .price-errors {
@@ -7874,6 +8131,7 @@ textarea.input {
 }
 
 .price-trace-link {
+  display: inline-block;
   margin-top: 10px;
   padding: 0;
   border: 0;
@@ -7882,6 +8140,11 @@ textarea.input {
   font-size: 9px;
   font-weight: 800;
   cursor: pointer;
+  text-decoration: none;
+}
+
+.price-trace-link:hover {
+  text-decoration: underline;
 }
 
 .price-composer {
@@ -8055,6 +8318,92 @@ textarea.input {
   margin-top: 9px;
 }
 
+.price-full-trace-link {
+  display: block;
+  margin: 7px 0 2px;
+  color: var(--primary);
+  font-size: 8px;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.price-full-trace-link:hover {
+  text-decoration: underline;
+}
+
+.price-trace-event {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 7px;
+  padding: 7px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 7px;
+  background: var(--surface-2);
+}
+
+.price-trace-event > div {
+  display: flex;
+  min-width: 0;
+  flex: 1;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.price-trace-event i {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  flex: 0 0 auto;
+  border-radius: 5px;
+  color: var(--primary);
+  background: var(--primary-soft);
+  font-size: 7px;
+  font-style: normal;
+  font-weight: 800;
+}
+
+.price-trace-event span {
+  min-width: 0;
+}
+
+.price-trace-event strong,
+.price-trace-event p {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.price-trace-event strong {
+  font-family: var(--mono);
+  font-size: 8px;
+}
+
+.price-trace-event p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: 8px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+.price-trace-event > small {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 7px;
+}
+
+.price-trace-event.warn {
+  border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+  background: color-mix(in srgb, var(--warning) 6%, var(--surface));
+}
+
+.price-trace-event.error {
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+
 .price-trace-events details {
   border: 1px solid var(--border-soft);
   border-radius: 7px;
@@ -8175,13 +8524,13 @@ textarea.input {
 
 @media (max-width: 1250px) {
   .price-page {
-    grid-template-columns: minmax(0, 1fr) 280px;
+    grid-template-columns: 155px minmax(0, 1fr) 250px;
   }
 }
 
 @media (max-width: 950px) {
   .price-page {
-    grid-template-columns: 1fr;
+    grid-template-columns: 145px minmax(0, 1fr);
   }
 
   .price-side {
@@ -8190,5 +8539,15 @@ textarea.input {
 
   .price-examples {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 720px) {
+  .price-page {
+    grid-template-columns: 1fr;
+  }
+
+  .price-history {
+    display: none;
   }
 }

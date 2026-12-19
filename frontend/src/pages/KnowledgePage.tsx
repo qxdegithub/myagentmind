@@ -1,8 +1,8 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import {
   BookOpenText,
   FileText,
-  Layers3,
   Send,
   Trash2,
   Upload,
@@ -200,7 +200,7 @@ export default function KnowledgePage() {
           <span><BookOpenText size={17} /></span>
           <div>
             <strong>文档中心</strong>
-            <small>{documents.length} 份账号文档</small>
+            <small>{documents.length} 份个人文档</small>
           </div>
         </div>
 
@@ -276,20 +276,12 @@ export default function KnowledgePage() {
       </aside>
 
       <section className="knowledge-chat">
-        <div className="knowledge-chat-heading">
-          <div>
-            <span><Layers3 size={15} /> LangGraph RAG</span>
-            <h2>企业知识助手</h2>
-          </div>
-          <small>账号隔离 · 版本过滤 · 混合检索 · RRF · Rerank · 引用</small>
-        </div>
-
         <div className="knowledge-messages">
           {!messages.length && (
             <div className="knowledge-welcome">
               <div className="welcome-icon">📚</div>
-              <h2>只检索当前账号的知识</h2>
-              <p>问题会经过 Query Rewrite、混合检索、重排和证据生成，并返回原文引用。</p>
+              <h2>只检索你的个人知识库</h2>
+              <p>这里只使用当前账号上传的资料；问题会经过 Query Rewrite、混合检索、重排和证据生成，并返回原文引用。</p>
             </div>
           )}
           {messages.map((message) => (
@@ -332,6 +324,14 @@ export default function KnowledgePage() {
                     ))}
                   </div>
                 ) : null}
+                {message.role === 'assistant' && message.data?.traceId && (
+                  <Link
+                    className="knowledge-full-trace-link"
+                    to={`/traces?traceId=${encodeURIComponent(message.data.traceId)}`}
+                  >
+                    查看完整 Trace
+                  </Link>
+                )}
               </div>
             </div>
           ))}
@@ -354,10 +354,17 @@ export default function KnowledgePage() {
       </section>
 
       <aside className="knowledge-trace">
-        <div className="knowledge-trace-heading">执行 Trace</div>
+        <div className="knowledge-trace-heading">执行与证据</div>
         {latest ? (
           <>
             <div className="trace-summary">
+              <span>Trace ID</span>
+              <Link
+                className="knowledge-trace-id-link"
+                to={`/traces?traceId=${encodeURIComponent(latest.traceId)}`}
+              >
+                {latest.traceId}
+              </Link>
               <span>当前问题</span>
               <p>{latest.rewrittenQuery}</p>
               <small>置信度 {Math.round(latest.confidence * 100)}%</small>

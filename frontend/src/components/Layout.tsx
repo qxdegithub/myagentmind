@@ -36,8 +36,8 @@ const pageMeta: Record<string, { title: string; desc: string; icon: LucideIcon }
     icon: ArrowLeftRight,
   },
   '/knowledge': {
-    title: '企业知识助手',
-    desc: '账号隔离知识库、混合检索、引用与 Trace',
+    title: '个人知识库',
+    desc: '账号隔离文档、混合检索、引用与 Trace',
     icon: BookOpenText,
   },
   '/file-extract': {
@@ -65,7 +65,7 @@ const pageMeta: Record<string, { title: string; desc: string; icon: LucideIcon }
 const navItems = [
   { to: '/chat', label: '智能对话', icon: MessageSquareText },
   { to: '/price-compare', label: '比价助手', icon: ArrowLeftRight },
-  { to: '/knowledge', label: '知识助手', icon: BookOpenText },
+  { to: '/knowledge', label: '个人知识库', icon: BookOpenText },
   { to: '/file-extract', label: '文件提取', icon: FileSearch },
   { to: '/monitor', label: '用量看板', icon: BarChart3 },
   { to: '/traces', label: 'Trace 查询', icon: Search },

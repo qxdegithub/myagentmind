@@ -6,13 +6,30 @@ import json
 import math
 import re
 import statistics
+import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal, TypedDict
 from urllib.parse import quote
 
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.graph import END, START, StateGraph
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
+
+from ..ai import complete as complete_llm
+from ..ai import model_connection
 from ..database import connect, transaction
+from .monitor import record_call
+from .trace_sanitizer import sanitize_trace_value
 
 
 PLATFORMS = ("taobao", "pdd", "jd")
@@ -45,6 +62,40 @@ KNOWN_KEYWORDS = ("袜子", "蓝牙耳机", "保温杯", "运动鞋", "键盘", 
 BLACKBOARD_LIMIT = 8
 BLACKBOARD_TTL_MINUTES = 60
 _BLACKBOARD_CACHE: dict[str, dict[str, Any]] = {}
+_MODEL_CALL_BUFFER: dict[str, dict[str, dict[str, Any]]] = {}
+_MODEL_CALL_LOCK = threading.Lock()
+
+_HIDDEN_TRACE_STAGES = {
+    "route_agent.llm_start",
+    "main_agent.llm_start",
+    "query_agent.llm_start",
+    "report_agent.llm_start",
+    "compare.start",
+    "compare.platform.start",
+    "compare.platform",
+    "compare.persist",
+    "compare.done",
+    "blackboard.write",
+    "nl2sql.parse",
+    "nl2sql.clarify",
+    "nl2sql.rejected",
+    "nl2sql.plan_ready",
+    "nl2sql.sql",
+    "nl2sql.execute",
+    "query.done",
+    "query.price_history.start",
+    "query.price_history.done",
+    "query.memory.start",
+    "query.memory.done",
+    "report.start",
+    "report.done",
+}
+_AGENT_NODE_BY_KEY = {
+    "main_agent": "main_agent.decision",
+    "chat_agent": "chat_agent.run",
+    "query_agent": "query_agent.run",
+    "report_agent": "report_agent.run",
+}
 
 
 def _now() -> datetime:
@@ -66,6 +117,414 @@ def _trace_id() -> str:
     return f"price-{uuid.uuid4().hex[:16]}"
 
 
+class PriceGraphState(TypedDict, total=False):
+    user_id: str
+    session_key: str
+    message: str
+    history: list[dict[str, str]]
+    model_config: dict[str, Any]
+    trace_id: str
+    latest: dict[str, Any] | None
+    active_task: dict[str, Any]
+    next_agent: str
+    main_iteration: int
+    execution_history: list[dict[str, Any]]
+    data: dict[str, Any] | None
+    data_text: str
+    report_text: str
+    which_agent: str
+    status: str
+    message_text: str
+    response: dict[str, Any]
+
+
+class MainAgentFilters(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    priceMin: float | None = Field(default=None, ge=0, le=10_000_000)
+    priceMax: float | None = Field(default=None, ge=0, le=10_000_000)
+    scoreMin: float | None = Field(default=None, ge=0, le=5)
+    salesMin: int | None = Field(default=None, ge=0, le=100_000_000)
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "MainAgentFilters":
+        if (
+            self.priceMin is not None
+            and self.priceMax is not None
+            and self.priceMin > self.priceMax
+        ):
+            raise ValueError("价格下限不能高于上限")
+        return self
+
+
+class MainAgentDecision(BaseModel):
+    """Pydantic contract for the supervisor's next-agent decision."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    next: Literal[
+        "compare_agent",
+        "query_agent",
+        "price_history_agent",
+        "history_memory_agent",
+        "report_agent",
+        "chat_agent",
+        "human_approval_agent",
+        "clarify",
+        "finalize",
+    ]
+    keyword: str | None = Field(default=None, max_length=40)
+    filters: MainAgentFilters = Field(default_factory=MainAgentFilters)
+    reason: str = Field(default="", max_length=300)
+
+    @field_validator("keyword")
+    @classmethod
+    def clean_keyword(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean = " ".join(value.split()).strip()
+        if not clean:
+            return None
+        if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _.-]+", clean):
+            raise ValueError("关键词包含不允许的字符")
+        return clean
+
+
+class ModelQueryPlan(BaseModel):
+    """Pydantic contract for LLM-produced NL-to-SQL conditions."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    platform: Literal["taobao", "pdd", "jd"] | None = None
+    recordId: int | None = Field(default=None, ge=1)
+    keyword: str | None = Field(default=None, max_length=40)
+    queryMode: Literal["list", "count"] = "list"
+    expectedCount: int | None = Field(default=None, ge=0, le=100_000_000)
+    priceMin: float | None = Field(default=None, ge=0, le=10_000_000)
+    priceMax: float | None = Field(default=None, ge=0, le=10_000_000)
+    priceMinExclusive: bool = False
+    priceMaxExclusive: bool = False
+    scoreMin: float | None = Field(default=None, ge=0, le=5)
+    scoreExclusive: bool = False
+    salesMin: int | None = Field(default=None, ge=0, le=100_000_000)
+    sort: Literal[
+        "price_asc",
+        "price_desc",
+        "score_desc",
+        "sales_desc",
+        "latest",
+    ] | None = None
+    limit: int | None = Field(default=None, ge=1, le=200)
+    hours: int | None = Field(default=None, ge=1, le=24 * 30)
+    needClarify: bool = False
+    clarifyQuestion: str | None = Field(default=None, max_length=200)
+
+    @field_validator("keyword")
+    @classmethod
+    def clean_keyword(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean = " ".join(value.split()).strip()
+        if not clean:
+            return None
+        if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _.-]+", clean):
+            raise ValueError("关键词包含不允许的字符")
+        return clean
+
+    @model_validator(mode="after")
+    def validate_constraints(self) -> "ModelQueryPlan":
+        if (
+            self.priceMin is not None
+            and self.priceMax is not None
+            and self.priceMin > self.priceMax
+        ):
+            raise ValueError("价格下限不能高于上限")
+        return self
+
+
+class SQLQuerySpec(BaseModel):
+    """Pydantic contract used immediately before SQL template compilation."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    platform: Literal["taobao", "pdd", "jd"]
+    user_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9_-]+$")
+    recordId: int | None = Field(default=None, ge=1)
+    keyword: str | None = Field(default=None, max_length=40)
+    queryMode: Literal["list", "count"] = "list"
+    priceMin: float | None = Field(default=None, ge=0)
+    priceMax: float | None = Field(default=None, ge=0)
+    priceMinExclusive: bool = False
+    priceMaxExclusive: bool = False
+    scoreMin: float | None = Field(default=None, ge=0, le=5)
+    scoreExclusive: bool = False
+    salesMin: int | None = Field(default=None, ge=0)
+    sort: Literal[
+        "price_asc",
+        "price_desc",
+        "score_desc",
+        "sales_desc",
+        "latest",
+    ] | None = None
+    limit: int = Field(default=10, ge=1, le=200)
+    hours: int | None = Field(default=None, ge=1, le=24 * 30)
+
+    @field_validator("keyword")
+    @classmethod
+    def validate_keyword(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean = value.strip()
+        if any(token in clean for token in ("'", '"', ";", "--", "/*", "*/")):
+            raise ValueError("关键词包含 SQL 危险字符")
+        return clean
+
+    @model_validator(mode="after")
+    def validate_bounds(self) -> "SQLQuerySpec":
+        if (
+            self.priceMin is not None
+            and self.priceMax is not None
+            and self.priceMin > self.priceMax
+        ):
+            raise ValueError("价格下限不能高于上限")
+        return self
+
+
+class UpdateGoodsOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["update"]
+    platform: Literal["taobao", "pdd", "jd"] | None = None
+    recordId: int | None = Field(default=None, ge=1)
+    filterKeyword: str | None = Field(default=None, max_length=40)
+    filterPriceMin: float | None = Field(default=None, ge=0)
+    filterPriceMax: float | None = Field(default=None, ge=0)
+    filterPriceMinExclusive: bool = False
+    filterPriceMaxExclusive: bool = False
+    filterScoreMin: float | None = Field(default=None, ge=0, le=5)
+    filterSalesMin: int | None = Field(default=None, ge=0)
+    newName: str | None = Field(default=None, max_length=255)
+    newPrice: float | None = Field(default=None, ge=0, le=10_000_000)
+    newShopName: str | None = Field(default=None, max_length=255)
+    newSales: int | None = Field(default=None, ge=0, le=100_000_000)
+    newScore: float | None = Field(default=None, ge=0, le=5)
+    newUrl: str | None = Field(default=None, max_length=512)
+    newKeyword: str | None = Field(default=None, max_length=128)
+    rawText: str = Field(min_length=1, max_length=2000)
+
+    @model_validator(mode="after")
+    def validate_update_target_and_values(self) -> "UpdateGoodsOperation":
+        if not any(
+            value is not None
+            for value in (
+                self.newName,
+                self.newPrice,
+                self.newShopName,
+                self.newSales,
+                self.newScore,
+                self.newUrl,
+                self.newKeyword,
+            )
+        ):
+            raise ValueError("修改操作至少需要一个新字段值")
+        if self.recordId is not None:
+            if self.platform is None:
+                raise ValueError("按记录 ID 修改时必须指定平台")
+            return self
+        if not any(
+            value is not None
+            for value in (
+                self.platform,
+                self.filterKeyword,
+                self.filterPriceMin,
+                self.filterPriceMax,
+                self.filterScoreMin,
+                self.filterSalesMin,
+            )
+        ):
+            raise ValueError("批量修改至少需要一个平台或筛选条件")
+        if (
+            self.filterPriceMin is not None
+            and self.filterPriceMax is not None
+            and self.filterPriceMin > self.filterPriceMax
+        ):
+            raise ValueError("筛选价格下限不能高于上限")
+        return self
+
+
+class InsertGoodsOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["insert"]
+    platform: Literal["taobao", "pdd", "jd"]
+    name: str = Field(min_length=2, max_length=255)
+    price: float = Field(ge=0, le=10_000_000)
+    shopName: str = Field(default="", max_length=255)
+    sales: int = Field(default=0, ge=0, le=100_000_000)
+    score: float = Field(default=4.5, ge=0, le=5)
+    url: str = Field(default="", max_length=512)
+    rawText: str = Field(min_length=1, max_length=2000)
+
+
+class DeleteGoodsOperation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["delete"]
+    platform: Literal["taobao", "pdd", "jd"] | None = None
+    recordId: int | None = Field(default=None, ge=1)
+    keyword: str | None = Field(default=None, max_length=40)
+    priceMin: float | None = Field(default=None, ge=0)
+    priceMax: float | None = Field(default=None, ge=0)
+    priceMinExclusive: bool = False
+    priceMaxExclusive: bool = False
+    scoreMin: float | None = Field(default=None, ge=0, le=5)
+    salesMin: int | None = Field(default=None, ge=0)
+    rawText: str = Field(min_length=1, max_length=2000)
+
+    @field_validator("keyword")
+    @classmethod
+    def clean_delete_keyword(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        clean = value.strip()
+        if any(token in clean for token in ("'", '"', ";", "--", "/*", "*/")):
+            raise ValueError("关键词包含 SQL 危险字符")
+        return clean or None
+
+    @model_validator(mode="after")
+    def validate_delete_target(self) -> "DeleteGoodsOperation":
+        if self.recordId is not None:
+            if self.platform is None:
+                raise ValueError("按记录 ID 删除时必须指定平台")
+            return self
+        if not any(
+            value is not None
+            for value in (
+                self.platform,
+                self.keyword,
+                self.priceMin,
+                self.priceMax,
+                self.scoreMin,
+                self.salesMin,
+            )
+        ):
+            raise ValueError("批量删除至少需要一个平台或筛选条件")
+        if (
+            self.priceMin is not None
+            and self.priceMax is not None
+            and self.priceMin > self.priceMax
+        ):
+            raise ValueError("价格下限不能高于上限")
+        return self
+
+
+GoodsWriteOperation = UpdateGoodsOperation | InsertGoodsOperation | DeleteGoodsOperation
+_GOODS_OPERATION_ADAPTER = TypeAdapter(GoodsWriteOperation)
+
+
+def _extract_json_object(text: str) -> dict[str, Any] | None:
+    clean = text.strip()
+    if clean.startswith("```"):
+        clean = re.sub(r"^```(?:json)?\s*", "", clean, flags=re.I)
+        clean = re.sub(r"\s*```$", "", clean)
+    start = clean.find("{")
+    end = clean.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    try:
+        value = json.loads(clean[start : end + 1])
+    except (TypeError, ValueError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def _record_price_model_call(
+    user_id: str,
+    trace_id: str,
+    stage: str,
+    completion: Any,
+) -> None:
+    if completion.fallback:
+        return
+    feature = {
+        "main": "price-main",
+        "chat": "price-chat",
+        "route": "price-route",
+        "query-plan": "price-query",
+        "report-polish": "price-report",
+    }.get(stage, "price-compare")
+    record_call(
+        user_id=user_id,
+        feature=feature,
+        input_tokens=completion.input_tokens,
+        output_tokens=completion.output_tokens,
+        latency_ms=completion.latency_ms,
+        trace_id=f"{trace_id}:{stage}",
+    )
+
+
+def _llm_trace_detail(
+    *,
+    agent: str,
+    messages: list[Any],
+    completion: Any,
+    model_config: dict[str, Any] | None,
+    validation: str,
+    parsed: Any = None,
+) -> dict[str, Any]:
+    conversation: list[dict[str, str]] = []
+    for message in messages:
+        message_type = str(getattr(message, "type", "") or "")
+        if message_type == "system":
+            continue
+        conversation.append(
+            {
+                "role": "assistant" if message_type == "ai" else "user",
+                "content": str(getattr(message, "content", "")),
+            }
+        )
+    input_payload = {
+        "user": conversation[-1]["content"] if conversation else "",
+        "messages": conversation,
+        "systemPromptExposed": False,
+    }
+    detail: dict[str, Any] = {
+        "agent": agent,
+        "model": str((model_config or {}).get("model") or ""),
+        "input": input_payload,
+        "output": completion.content,
+        "fallback": completion.fallback,
+        "validation": validation,
+        "tokens": {
+            "input": completion.input_tokens,
+            "output": completion.output_tokens,
+        },
+        "latencyMs": completion.latency_ms,
+    }
+    if parsed is not None:
+        detail["parsed"] = parsed
+    return detail
+
+
+def _clean_model_text(value: Any, max_length: int = 80) -> str:
+    if not isinstance(value, str):
+        return ""
+    clean = " ".join(value.split()).strip()
+    if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9 _./:-]+", clean):
+        return ""
+    return clean[:max_length]
+
+
+def _optional_number(value: Any, *, minimum: float = 0.0) -> float | None:
+    if value is None or value == "":
+        return None
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) and parsed >= minimum else None
+
+
 class PriceTrace:
     def __init__(self, user_id: str, trace_id: str | None = None) -> None:
         self.user_id = user_id
@@ -80,6 +539,37 @@ class PriceTrace:
         level: str = "info",
         duration_ms: int | None = None,
     ) -> None:
+        if stage in _HIDDEN_TRACE_STAGES:
+            return
+        if stage.endswith((".llm_call", ".llm_fallback")):
+            agent_key = stage.split(".", 1)[0]
+            with _MODEL_CALL_LOCK:
+                _MODEL_CALL_BUFFER.setdefault(self.trace_id, {})[agent_key] = {
+                    "event": stage,
+                    "message": message,
+                    **(detail or {}),
+                    "durationMs": duration_ms,
+                }
+            return
+        current_detail = dict(detail or {})
+        agent_key = next(
+            (
+                key
+                for key, node_stage in _AGENT_NODE_BY_KEY.items()
+                if node_stage == stage
+            ),
+            None,
+        )
+        if agent_key:
+            with _MODEL_CALL_LOCK:
+                model_call = _MODEL_CALL_BUFFER.get(self.trace_id, {}).pop(
+                    agent_key,
+                    None,
+                )
+                if not _MODEL_CALL_BUFFER.get(self.trace_id):
+                    _MODEL_CALL_BUFFER.pop(self.trace_id, None)
+            if model_call:
+                current_detail["modelCall"] = model_call
         with transaction() as connection:
             connection.execute(
                 """
@@ -94,7 +584,11 @@ class PriceTrace:
                     stage,
                     level,
                     message[:512],
-                    json.dumps(detail or {}, ensure_ascii=False, default=str),
+                    json.dumps(
+                        sanitize_trace_value(current_detail),
+                        ensure_ascii=False,
+                        default=str,
+                    ),
                     duration_ms,
                     _now_iso(),
                 ),
@@ -592,10 +1086,34 @@ def _extract_keyword(text: str) -> str:
         "份报告",
         "分析",
         "报告",
+        "比较一下",
+        "对比一下",
+        "那个",
+        "哪个",
+        "哪款",
+        "它们",
+        "更划算",
+        "划算",
+        "哪个好",
+        "哪个划算",
+        "怎么选",
+        "买哪个",
+        "选哪个",
+        "推荐哪个",
+        "值得买",
         "这些",
         "上面的",
         "刚才",
         "商品",
+        "数据",
+        "记录",
+        "当前",
+        "库里",
+        "有多少",
+        "多少条",
+        "几条",
+        "数量",
+        "吗",
         "所有",
         "全部",
         "并且",
@@ -611,7 +1129,17 @@ def _extract_keyword(text: str) -> str:
     for word in sorted(stop_words, key=len, reverse=True):
         cleaned = cleaned.replace(word, " ")
     tokens = re.findall(r"[\u4e00-\u9fffA-Za-z]{2,20}", cleaned)
-    stop_tokens = {"什么", "哪些", "怎么", "一下", "价格", "现在", "多少", "多少", "多少", "多少", "多少"}
+    stop_tokens = {
+        "什么",
+        "哪些",
+        "怎么",
+        "一下",
+        "价格",
+        "现在",
+        "多少",
+        "数据",
+        "记录",
+    }
     candidates = [token for token in tokens if token not in stop_tokens]
     return max(candidates, key=len) if candidates else ""
 
@@ -620,6 +1148,8 @@ def _parse_constraints(text: str) -> dict[str, Any]:
     constraints: dict[str, Any] = {
         "priceMin": None,
         "priceMax": None,
+        "priceMinExclusive": False,
+        "priceMaxExclusive": False,
         "scoreMin": None,
         "scoreExclusive": False,
         "salesMin": None,
@@ -648,8 +1178,10 @@ def _parse_constraints(text: str) -> dict[str, Any]:
             number = float(value)
             if operator in {"低于", "不超过", "以下", "小于", "<="}:
                 constraints["priceMax"] = number
+                constraints["priceMaxExclusive"] = operator in {"低于", "小于", "<"}
             else:
                 constraints["priceMin"] = number
+                constraints["priceMinExclusive"] = operator in {"高于", "大于", "超过", ">"}
     score_match = re.search(
         r"评分\s*(大于等于|大于|高于|不低于|超过|>=|>)\s*(\d+(?:\.\d+)?)",
         text,
@@ -684,20 +1216,44 @@ def _parse_constraints(text: str) -> dict[str, Any]:
     return constraints
 
 
+def _is_count_query(text: str) -> bool:
+    return bool(
+        re.search(
+            r"有多少|多少条|几条|数量|总数|多少商品|有多少数据|"
+            r"有\s*\d+\s*条.{0,8}(?:吗|么|嘛)|是不是\s*\d+\s*条",
+            text,
+        )
+    )
+
+
 def parse_query_plan(text: str) -> dict[str, Any]:
     platforms = _extract_platforms(text)
     constraints = _parse_constraints(text)
     keyword = _extract_keyword(text)
+    id_match = re.search(r"(?:id|ID|记录)\s*[:：#]?\s*(\d+)", text)
+    record_id = int(id_match.group(1)) if id_match else None
+    if record_id is not None:
+        keyword = ""
+    query_mode = "count" if _is_count_query(text) else "list"
+    expected_count = None
+    if query_mode == "count":
+        count_match = re.search(r"(?:有|是)?\s*(\d+)\s*条", text)
+        if count_match:
+            expected_count = int(count_match.group(1))
+        constraints["limit"] = None
     missing: list[str] = []
     if len(platforms) > 1 or "或" in text or "或者" in text:
         missing.append("先确认要查询哪个平台，以及多个条件是同时满足还是任一满足")
     elif not platforms:
         missing.append("要查询哪个平台：淘宝、拼多多还是京东？")
-    if not keyword:
+    if query_mode == "list" and not keyword and record_id is None:
         missing.append("要查询什么商品？")
     return {
         "platforms": platforms[:1],
+        "recordId": record_id,
         "keyword": keyword,
+        "queryMode": query_mode,
+        "expectedCount": expected_count,
         **constraints,
         "missing": missing,
     }
@@ -706,38 +1262,73 @@ def parse_query_plan(text: str) -> dict[str, Any]:
 def build_query_sql(plan: dict[str, Any], user_id: str) -> tuple[str, list[Any]]:
     if len(plan.get("platforms") or []) != 1:
         raise ValueError("缺少唯一平台")
-    platform = plan["platforms"][0]
-    table = _platform_catalog_table(platform)
+    try:
+        spec = SQLQuerySpec.model_validate(
+            {
+                "platform": plan["platforms"][0],
+                "user_id": user_id,
+                "recordId": plan.get("recordId"),
+                "keyword": plan.get("keyword") or None,
+                "queryMode": plan.get("queryMode") or "list",
+                "priceMin": plan.get("priceMin"),
+                "priceMax": plan.get("priceMax"),
+                "priceMinExclusive": bool(plan.get("priceMinExclusive")),
+                "priceMaxExclusive": bool(plan.get("priceMaxExclusive")),
+                "scoreMin": plan.get("scoreMin"),
+                "scoreExclusive": bool(plan.get("scoreExclusive")),
+                "salesMin": plan.get("salesMin"),
+                "sort": plan.get("sort"),
+                "limit": int(plan.get("limit") or 10),
+                "hours": plan.get("hours"),
+            }
+        )
+    except ValidationError as exc:
+        raise ValueError("查询条件未通过 Pydantic 校验") from exc
+    table = _platform_catalog_table(spec.platform)
     if table not in {f"{item}_goods" for item in PLATFORMS}:
         raise ValueError("表不在白名单内")
+    conditions = ["user_id = ?"]
+    params: list[Any] = [spec.user_id]
+    if spec.recordId is not None:
+        conditions.append("id = ?")
+        params.append(spec.recordId)
+    if spec.keyword:
+        patterns = _keyword_patterns(spec.keyword)
+        conditions.append(
+            "(" + " OR ".join("name LIKE ?" for _ in patterns) + " OR keyword = ?)"
+        )
+        params.extend([*patterns, spec.keyword])
+    if spec.priceMin is not None:
+        conditions.append(
+            "price > ?" if spec.priceMinExclusive else "price >= ?"
+        )
+        params.append(spec.priceMin)
+    if spec.priceMax is not None:
+        conditions.append(
+            "price < ?" if spec.priceMaxExclusive else "price <= ?"
+        )
+        params.append(spec.priceMax)
+    if spec.scoreMin is not None:
+        operator = ">" if spec.scoreExclusive else ">="
+        conditions.append(f"score {operator} ?")
+        params.append(spec.scoreMin)
+    if spec.salesMin is not None:
+        conditions.append("sales >= ?")
+        params.append(spec.salesMin)
+    if spec.hours:
+        conditions.append("fetched_at >= ?")
+        params.append((_now() - timedelta(hours=spec.hours)).isoformat())
+    where_sql = " AND ".join(conditions)
+    if spec.queryMode == "count":
+        sql = f"SELECT COUNT(*) AS count FROM {table} WHERE {where_sql}"
+        return sql, params
     columns = (
         "id, name, price, shop_name, sales, score, url, keyword, fetched_at"
     )
     for column in columns.replace(" ", "").split(","):
         if column not in GOODS_COLUMNS:
             raise ValueError("列不在白名单内")
-    sql = f"SELECT {columns} FROM {table} WHERE user_id = ?"
-    params: list[Any] = [user_id]
-    if plan.get("keyword"):
-        patterns = _keyword_patterns(str(plan["keyword"]))
-        sql += " AND (" + " OR ".join("name LIKE ?" for _ in patterns) + " OR keyword = ?)"
-        params.extend([*patterns, plan["keyword"]])
-    if plan.get("priceMin") is not None:
-        sql += " AND price >= ?"
-        params.append(plan["priceMin"])
-    if plan.get("priceMax") is not None:
-        sql += " AND price <= ?"
-        params.append(plan["priceMax"])
-    if plan.get("scoreMin") is not None:
-        operator = ">" if plan.get("scoreExclusive") else ">="
-        sql += f" AND score {operator} ?"
-        params.append(plan["scoreMin"])
-    if plan.get("salesMin") is not None:
-        sql += " AND sales >= ?"
-        params.append(plan["salesMin"])
-    if plan.get("hours"):
-        sql += " AND fetched_at >= ?"
-        params.append((_now() - timedelta(hours=int(plan["hours"]))).isoformat())
+    sql = f"SELECT {columns} FROM {table} WHERE {where_sql}"
     order_map = {
         "price_asc": "price ASC",
         "price_desc": "price DESC",
@@ -745,9 +1336,9 @@ def build_query_sql(plan: dict[str, Any], user_id: str) -> tuple[str, list[Any]]
         "sales_desc": "sales DESC",
         "latest": "fetched_at DESC",
     }
-    order = order_map.get(str(plan.get("sort") or ""), "score DESC, sales DESC")
+    order = order_map.get(spec.sort or "", "score DESC, sales DESC")
     sql += f" ORDER BY {order}, id DESC LIMIT ?"
-    params.append(int(plan.get("limit") or 10))
+    params.append(spec.limit)
     return sql, params
 
 
@@ -779,16 +1370,27 @@ def _log_operation(
         )
 
 
-def query_agent(
+async def query_agent(
     user_id: str,
     text: str,
     *,
     trace: PriceTrace | None = None,
+    model_config: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     trace = trace or PriceTrace(user_id)
     trace.add("nl2sql.parse", "解析自然语言查询条件", detail={"text": text})
-    plan = parse_query_plan(text)
+    plan, _completion = await _query_plan_with_model(
+        user_id=user_id,
+        trace=trace,
+        text=text,
+        model_config=model_config,
+    )
+    trace.add(
+        "nl2sql.plan_ready",
+        "查询条件已校验",
+        detail={"plan": plan, "source": plan.get("source", "rules")},
+    )
     if plan["missing"]:
         message = "；".join(plan["missing"])
         trace.add("nl2sql.clarify", message, level="warn")
@@ -828,6 +1430,78 @@ def query_agent(
     platform = plan["platforms"][0]
     with connect() as connection:
         raw_rows = connection.execute(sql, params).fetchall()
+    elapsed = int((time.perf_counter() - started) * 1000)
+    if plan.get("queryMode") == "count":
+        total = int(raw_rows[0]["count"]) if raw_rows else 0
+        platform_label = PLATFORM_LABELS[platform]
+        keyword = str(plan.get("keyword") or "")
+        subject = f"符合“{keyword}”条件的" if keyword else ""
+        expected = plan.get("expectedCount")
+        if expected is not None:
+            if total == int(expected):
+                answer_text = (
+                    f"是的，{platform_label}当前共有 {total} 条{subject}商品数据。"
+                )
+            else:
+                answer_text = (
+                    f"不是，{platform_label}当前共有 {total} 条{subject}商品数据，"
+                    f"不是 {expected} 条。"
+                )
+        else:
+            answer_text = (
+                f"{platform_label}当前共有 {total} 条{subject}商品数据。"
+            )
+        data = {
+            "kind": "query",
+            "title": f"{platform_label}商品数据统计",
+            "rows": [],
+            "groups": {},
+            "facts": {
+                "count": total,
+                "platformCounts": {platform: total},
+                "price": None,
+                "score": None,
+                "sales": None,
+            },
+            "errors": [],
+            "freshness": f"刚刚 · {_now_iso()}",
+            "elapsed": elapsed,
+            "traceId": trace.trace_id,
+            "source": "demo",
+            "isDemo": True,
+            "queryMode": "count",
+            "rowType": "count",
+            "count": total,
+            "expectedCount": expected,
+            "answerText": answer_text,
+            "dataText": answer_text,
+            "sql": sql,
+        }
+        _log_operation(
+            user_id,
+            action="query",
+            raw_text=text,
+            sql_text=sql,
+            status="ok",
+            detail={
+                "mode": "count",
+                "count": total,
+                "expectedCount": expected,
+                "params": params,
+            },
+        )
+        trace.add(
+            "nl2sql.execute",
+            f"统计查询完成，共 {total} 条",
+            detail={"mode": "count", "count": total},
+            duration_ms=elapsed,
+        )
+        return {
+            "status": "ok",
+            "message": "",
+            "data": data,
+            "traceId": trace.trace_id,
+        }
     rows = [
         _goods_row(
             platform,
@@ -846,7 +1520,6 @@ def query_agent(
         for row in raw_rows
     ]
     _add_composite_scores(rows)
-    elapsed = int((time.perf_counter() - started) * 1000)
     data = _contract(
         kind="query",
         title=f"{PLATFORM_LABELS[platform]} · {plan['keyword']} 查库结果",
@@ -1102,11 +1775,12 @@ def _all_rows(data: dict) -> list[dict]:
     return list(data.get("rows") or [])
 
 
-def report_agent(
+async def report_agent(
     data: dict | None,
     *,
     user_id: str,
     trace: PriceTrace | None = None,
+    model_config: dict[str, Any] | None = None,
 ) -> str:
     started = time.perf_counter()
     trace = trace or PriceTrace(user_id)
@@ -1126,7 +1800,14 @@ def report_agent(
         PLATFORM_LABELS.get(platform, platform) for platform in PLATFORMS if platform in platforms
     ]
     if any(row.get("rowType") == "price_change" for row in rows):
-        return _price_change_report(rows, trace, started)
+        template = _price_change_report(rows, trace, started)
+        return await _polish_report_with_model(
+            template=template,
+            data=data,
+            user_id=user_id,
+            trace=trace,
+            model_config=model_config,
+        )
 
     best = max(
         rows,
@@ -1197,7 +1878,13 @@ def report_agent(
         detail={"rowCount": len(rows), "platformCount": len(platforms)},
         duration_ms=elapsed,
     )
-    return report
+    return await _polish_report_with_model(
+        template=report,
+        data=data,
+        user_id=user_id,
+        trace=trace,
+        model_config=model_config,
+    )
 
 
 def _price_change_report(
@@ -1335,23 +2022,280 @@ def _age_minutes(value: str) -> float:
         return BLACKBOARD_TTL_MINUTES + 1
 
 
-def _detect_write_task(text: str) -> dict | None:
-    platform = _extract_platforms(text)
-    if len(platform) != 1:
-        return None
-    match = re.search(
-        r"(?:把|将)?\s*(?:淘宝|天猫|拼多多|京东|pdd|taobao|jd)?\s*(?:id|ID)?\s*(\d+)\s*"
-        r"(?:的)?价格\s*(?:改|设|调整)(?:成|为)?\s*(\d+(?:\.\d+)?)",
+def _has_write_intent(text: str) -> bool:
+    if re.search(
+        r"删除|删掉|移除|去掉|新增|添加|增加|上架|加入|更新|编辑|修改",
         text,
+    ):
+        return True
+    return bool(
+        re.search(
+            r"(?:把|将).{0,24}(?:价格|名称|销量|评分|店铺|链接|商品|记录).{0,24}(?:改|设|调整|删)",
+            text,
+        )
     )
-    if not match:
+
+
+def _detect_write_task(text: str) -> GoodsWriteOperation | None:
+    platforms = _extract_platforms(text)
+    if len(platforms) > 1:
         return None
-    return {
-        "platform": platform[0],
-        "recordId": int(match.group(1)),
-        "newPrice": round(float(match.group(2)), 2),
-        "rawText": text,
-    }
+    platform = platforms[0] if platforms else None
+
+    if re.search(r"改|调整|更新|编辑|修改", text) or re.search(
+        r"(?:把|将).{0,40}设",
+        text,
+    ):
+        fields: dict[str, Any] = {}
+        value_end = r"(?=(?:[，,。;；\n]|价格|销量|评分|店铺|链接|URL|url|关键词|$))"
+        name_match = re.search(
+            r"(?:商品名称|商品名|名称|名字)\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*"
+            r"(.{1,255}?)" + value_end,
+            text,
+        )
+        if name_match:
+            fields["newName"] = name_match.group(1).strip()
+        shop_match = re.search(
+            r"(?:店铺|商家|店名)\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*"
+            r"(.{1,255}?)" + value_end,
+            text,
+        )
+        if shop_match:
+            fields["newShopName"] = shop_match.group(1).strip()
+        price_match = re.search(
+            r"价格\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*(\d+(?:\.\d+)?)",
+            text,
+        )
+        if price_match:
+            fields["newPrice"] = round(float(price_match.group(1)), 2)
+        sales_match = re.search(
+            r"销量\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*(\d+)",
+            text,
+        )
+        if sales_match:
+            fields["newSales"] = int(sales_match.group(1))
+        score_match = re.search(
+            r"评分\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*(\d+(?:\.\d+)?)",
+            text,
+        )
+        if score_match:
+            fields["newScore"] = round(float(score_match.group(1)), 2)
+        url_match = re.search(
+            r"(?:链接|URL|url)\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*(https?://[^\s，,。;；]+)",
+            text,
+        )
+        if url_match:
+            fields["newUrl"] = url_match.group(1)
+        keyword_match = re.search(
+            r"(?:关键词|分类)\s*(?:改|设|调整|更新|修改)?(?:成|为)?\s*"
+            r"(.{1,128}?)" + value_end,
+            text,
+        )
+        if keyword_match:
+            fields["newKeyword"] = keyword_match.group(1).strip()
+        if fields:
+            id_match = re.search(r"(?:id|ID|记录)\s*[:：#]?\s*(\d+)", text)
+            constraints = _parse_constraints(text)
+            keyword = _extract_keyword(text)
+            try:
+                return _GOODS_OPERATION_ADAPTER.validate_python(
+                    {
+                        "action": "update",
+                        "platform": platform,
+                        "recordId": (
+                            int(id_match.group(1)) if id_match else None
+                        ),
+                        "filterKeyword": keyword or None,
+                        "filterPriceMin": constraints.get("priceMin"),
+                        "filterPriceMax": constraints.get("priceMax"),
+                        "filterPriceMinExclusive": constraints.get(
+                            "priceMinExclusive",
+                            False,
+                        ),
+                        "filterPriceMaxExclusive": constraints.get(
+                            "priceMaxExclusive",
+                            False,
+                        ),
+                        "filterScoreMin": constraints.get("scoreMin"),
+                        "filterSalesMin": constraints.get("salesMin"),
+                        **fields,
+                        "rawText": text,
+                    }
+                )
+            except ValidationError:
+                return None
+
+    if re.search(r"删除|删掉|移除|去掉", text):
+        id_match = re.search(r"(?:id|ID|记录)\s*[:：#]?\s*(\d+)", text)
+        if id_match:
+            try:
+                return _GOODS_OPERATION_ADAPTER.validate_python(
+                    {
+                        "action": "delete",
+                        "platform": platform,
+                        "recordId": int(id_match.group(1)),
+                        "rawText": text,
+                    }
+                )
+            except ValidationError:
+                return None
+        constraints = _parse_constraints(text)
+        keyword = _extract_keyword(text)
+        try:
+            return _GOODS_OPERATION_ADAPTER.validate_python(
+                {
+                    "action": "delete",
+                    "platform": platform,
+                    "recordId": None,
+                    "keyword": keyword or None,
+                    "priceMin": constraints.get("priceMin"),
+                    "priceMax": constraints.get("priceMax"),
+                    "priceMinExclusive": constraints.get(
+                        "priceMinExclusive",
+                        False,
+                    ),
+                    "priceMaxExclusive": constraints.get(
+                        "priceMaxExclusive",
+                        False,
+                    ),
+                    "scoreMin": constraints.get("scoreMin"),
+                    "salesMin": constraints.get("salesMin"),
+                    "rawText": text,
+                }
+            )
+        except ValidationError:
+            return None
+
+    if re.search(r"新增|添加|增加|上架|加入", text) and platform:
+        name_match = re.search(
+            r"(?:商品名称|商品名|名称|名字)\s*[:：]?\s*"
+            r"(.{2,80}?)(?=(?:[，,。;；\n]|价格|售价|销量|评分|店铺|链接|$))",
+            text,
+        )
+        if not name_match:
+            name_match = re.search(
+                r"(?:商品)\s*[:：]?\s*"
+                r"(.{2,80}?)(?=(?:[，,。;；\n]|价格|售价|销量|评分|店铺|链接|$))",
+                text,
+            )
+        price_match = re.search(
+            r"(?:价格|售价)\s*[:：]?\s*(\d+(?:\.\d+)?)",
+            text,
+        )
+        if not name_match or not price_match:
+            return None
+        shop_match = re.search(
+            r"(?:店铺|商家|店名)\s*[:：]?\s*([^，,。;；\n]{1,80})",
+            text,
+        )
+        sales_match = re.search(r"销量\s*[:：]?\s*(\d+)", text)
+        score_match = re.search(
+            r"评分\s*[:：]?\s*(\d+(?:\.\d+)?)",
+            text,
+        )
+        url_match = re.search(r"https?://[^\s，,。;；]+", text)
+        try:
+            return _GOODS_OPERATION_ADAPTER.validate_python(
+                {
+                    "action": "insert",
+                    "platform": platform,
+                    "name": name_match.group(1).strip(),
+                    "price": float(price_match.group(1)),
+                    "shopName": shop_match.group(1).strip() if shop_match else "",
+                    "sales": int(sales_match.group(1)) if sales_match else 0,
+                    "score": float(score_match.group(1)) if score_match else 4.5,
+                    "url": url_match.group(0) if url_match else "",
+                    "rawText": text,
+                }
+            )
+        except ValidationError:
+            return None
+    return None
+
+
+def _bulk_delete_where(
+    operation: DeleteGoodsOperation,
+    user_id: str,
+) -> tuple[str, list[Any]]:
+    conditions = ["user_id = ?"]
+    params: list[Any] = [user_id]
+    if operation.keyword:
+        patterns = _keyword_patterns(operation.keyword)
+        conditions.append(
+            "("
+            + " OR ".join("name LIKE ?" for _ in patterns)
+            + " OR keyword = ?)"
+        )
+        params.extend([*patterns, operation.keyword])
+    if operation.priceMin is not None:
+        operator = ">" if operation.priceMinExclusive else ">="
+        conditions.append(f"price {operator} ?")
+        params.append(operation.priceMin)
+    if operation.priceMax is not None:
+        operator = "<" if operation.priceMaxExclusive else "<="
+        conditions.append(f"price {operator} ?")
+        params.append(operation.priceMax)
+    if operation.scoreMin is not None:
+        conditions.append("score >= ?")
+        params.append(operation.scoreMin)
+    if operation.salesMin is not None:
+        conditions.append("sales >= ?")
+        params.append(operation.salesMin)
+    return " AND ".join(conditions), params
+
+
+def _bulk_update_where(
+    operation: UpdateGoodsOperation,
+    user_id: str,
+) -> tuple[str, list[Any]]:
+    conditions = ["user_id = ?"]
+    params: list[Any] = [user_id]
+    if operation.filterKeyword:
+        patterns = _keyword_patterns(operation.filterKeyword)
+        conditions.append(
+            "("
+            + " OR ".join("name LIKE ?" for _ in patterns)
+            + " OR keyword = ?)"
+        )
+        params.extend([*patterns, operation.filterKeyword])
+    if operation.filterPriceMin is not None:
+        operator = ">" if operation.filterPriceMinExclusive else ">="
+        conditions.append(f"price {operator} ?")
+        params.append(operation.filterPriceMin)
+    if operation.filterPriceMax is not None:
+        operator = "<" if operation.filterPriceMaxExclusive else "<="
+        conditions.append(f"price {operator} ?")
+        params.append(operation.filterPriceMax)
+    if operation.filterScoreMin is not None:
+        conditions.append("score >= ?")
+        params.append(operation.filterScoreMin)
+    if operation.filterSalesMin is not None:
+        conditions.append("sales >= ?")
+        params.append(operation.filterSalesMin)
+    return " AND ".join(conditions), params
+
+
+def _update_assignments(
+    operation: UpdateGoodsOperation,
+    now: str,
+) -> tuple[list[str], list[Any]]:
+    assignments: list[str] = []
+    params: list[Any] = []
+    for value, column in (
+        (operation.newName, "name"),
+        (operation.newPrice, "price"),
+        (operation.newShopName, "shop_name"),
+        (operation.newSales, "sales"),
+        (operation.newScore, "score"),
+        (operation.newUrl, "url"),
+        (operation.newKeyword, "keyword"),
+    ):
+        if value is not None:
+            assignments.append(f"{column} = ?")
+            params.append(value)
+    assignments.append("updated_at = ?")
+    params.append(now)
+    return assignments, params
 
 
 def _create_audit_task(
@@ -1359,53 +2303,215 @@ def _create_audit_task(
     message: str,
     trace: PriceTrace,
 ) -> dict | None:
-    parsed = _detect_write_task(message)
-    if not parsed:
+    operation = _detect_write_task(message)
+    if not operation:
+        if _has_write_intent(message):
+            return {
+                "status": "clarify",
+                "message": "写操作参数未通过 Pydantic 校验，请补充平台、记录 ID、名称或价格。",
+            }
         return None
-    table = _platform_catalog_table(parsed["platform"])
-    with connect() as connection:
-        target = connection.execute(
-            f"""
-            SELECT id, name, price FROM {table}
-            WHERE id = ? AND user_id = ?
-            """,
-            (parsed["recordId"], user_id),
-        ).fetchone()
-    if not target:
+    now = _now_iso()
+    task_platform = operation.platform or "all"
+    preview_count: int | None = None
+
+    if isinstance(operation, InsertGoodsOperation) and not operation.url:
+        operation = operation.model_copy(
+            update={
+                "url": (
+                    f"https://manual.example/{operation.platform}/"
+                    f"{uuid.uuid4().hex[:16]}"
+                )
+            }
+        )
+
+    if isinstance(operation, UpdateGoodsOperation):
+        assignments, value_params = _update_assignments(operation, now)
+        if operation.recordId is not None:
+            if not operation.platform:
+                return {
+                    "status": "clarify",
+                    "message": "按记录 ID 修改时必须指定平台。",
+                }
+            table = _platform_catalog_table(operation.platform)
+            with connect() as connection:
+                target = connection.execute(
+                    f"SELECT id FROM {table} WHERE id = ? AND user_id = ?",
+                    (operation.recordId, user_id),
+                ).fetchone()
+            if not target:
+                return {
+                    "status": "clarify",
+                    "message": (
+                        f"没有找到平台 {PLATFORM_LABELS[operation.platform]} 的记录 "
+                        f"id={operation.recordId}。"
+                    ),
+                }
+            preview_sql = (
+                f"UPDATE {table} SET {', '.join(assignments)} "
+                "WHERE id = ? AND user_id = ?"
+            )
+            params: Any = [*value_params, operation.recordId, user_id]
+            preview_count = 1
+        else:
+            target_platforms = (
+                [operation.platform] if operation.platform else list(PLATFORMS)
+            )
+            statements: list[dict[str, Any]] = []
+            total = 0
+            with connect() as connection:
+                for target_platform in target_platforms:
+                    target_table = _platform_catalog_table(target_platform)
+                    where_sql, where_params = _bulk_update_where(
+                        operation,
+                        user_id,
+                    )
+                    count_row = connection.execute(
+                        f"SELECT COUNT(*) AS count FROM {target_table} "
+                        f"WHERE {where_sql}",
+                        where_params,
+                    ).fetchone()
+                    total += int(count_row["count"])
+                    statements.append(
+                        {
+                            "platform": target_platform,
+                            "table": target_table,
+                            "where": where_sql,
+                            "targetParams": where_params,
+                        }
+                    )
+            if total == 0:
+                return {
+                    "status": "clarify",
+                    "message": "没有找到符合修改条件的商品记录。",
+                }
+            preview_count = total
+            preview_sql = "\n".join(
+                f"UPDATE {statement['table']} SET {', '.join(assignments)} "
+                f"WHERE {statement['where']}"
+                for statement in statements
+            )
+            params = {
+                "mode": "bulk",
+                "count": total,
+                "statements": statements,
+            }
+    elif isinstance(operation, DeleteGoodsOperation):
+        if operation.recordId is not None:
+            if not operation.platform:
+                return {
+                    "status": "clarify",
+                    "message": "按记录 ID 删除时必须指定平台。",
+                }
+            table = _platform_catalog_table(operation.platform)
+            with connect() as connection:
+                target = connection.execute(
+                    f"SELECT id FROM {table} WHERE id = ? AND user_id = ?",
+                    (operation.recordId, user_id),
+                ).fetchone()
+            if not target:
+                return {
+                    "status": "clarify",
+                    "message": (
+                        f"没有找到平台 {PLATFORM_LABELS[operation.platform]} 的记录 "
+                        f"id={operation.recordId}。"
+                    ),
+                }
+            preview_sql = f"DELETE FROM {table} WHERE id = ? AND user_id = ?"
+            params: Any = [operation.recordId, user_id]
+            preview_count = 1
+        else:
+            target_platforms = (
+                [operation.platform] if operation.platform else list(PLATFORMS)
+            )
+            statements: list[dict[str, Any]] = []
+            total = 0
+            with connect() as connection:
+                for target_platform in target_platforms:
+                    target_table = _platform_catalog_table(target_platform)
+                    where_sql, statement_params = _bulk_delete_where(
+                        operation,
+                        user_id,
+                    )
+                    count_row = connection.execute(
+                        f"SELECT COUNT(*) AS count FROM {target_table} "
+                        f"WHERE {where_sql}",
+                        statement_params,
+                    ).fetchone()
+                    total += int(count_row["count"])
+                    statements.append(
+                        {
+                            "platform": target_platform,
+                            "table": target_table,
+                            "where": where_sql,
+                            "params": statement_params,
+                        }
+                    )
+            if total == 0:
+                return {
+                    "status": "clarify",
+                    "message": "没有找到符合删除条件的商品记录。",
+                }
+            preview_count = total
+            preview_sql = "\n".join(
+                f"DELETE FROM {statement['table']} WHERE {statement['where']}"
+                for statement in statements
+            )
+            params = {
+                "mode": "bulk",
+                "count": total,
+                "statements": statements,
+            }
+    elif isinstance(operation, InsertGoodsOperation):
+        table = _platform_catalog_table(operation.platform)
+        with connect() as connection:
+            duplicate = connection.execute(
+                f"SELECT id FROM {table} WHERE user_id = ? AND url = ?",
+                (user_id, operation.url),
+            ).fetchone()
+        if duplicate:
+            return {
+                "status": "clarify",
+                "message": "该商品链接已经存在，请改用修改价格工单。",
+            }
+        preview_sql = (
+            f"INSERT INTO {table} ("
+            "user_id, name, price, shop_name, sales, score, url, keyword, "
+            "fetched_at, updated_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        )
+        params = [
+            user_id,
+            operation.name,
+            operation.price,
+            operation.shopName,
+            operation.sales,
+            operation.score,
+            operation.url,
+            "手工新增",
+            now,
+            now,
+        ]
+    else:
         return {
             "status": "clarify",
-            "message": (
-                f"没有找到平台 {PLATFORM_LABELS[parsed['platform']]} 的记录 "
-                f"id={parsed['recordId']}。"
-            ),
+            "message": "不支持的写操作类型。",
         }
-    now = _now_iso()
-    op_json = {
-        **parsed,
-        "oldPrice": round(float(target["price"]), 2),
-        "name": target["name"],
-    }
-    preview_sql = (
-        f"UPDATE {table} SET price = ?, updated_at = ? "
-        "WHERE id = ? AND user_id = ?"
-    )
-    params = [
-        parsed["newPrice"],
-        now,
-        parsed["recordId"],
-        user_id,
-    ]
-    with transaction() as connection:
+
+    op_json = operation.model_dump()
+    with connect() as connection:
         cursor = connection.execute(
             """
             INSERT INTO goods_audit_task (
-                op_user_id, action, platform, raw_text, op_json,
+                op_user_id, trace_id, action, platform, raw_text, op_json,
                 preview_sql, params_json, status, created_at
-            ) VALUES (?, 'update', ?, ?, ?, ?, ?, 'pending', ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
             """,
             (
                 user_id,
-                parsed["platform"],
+                trace.trace_id,
+                operation.action,
+                task_platform,
                 message,
                 json.dumps(op_json, ensure_ascii=False),
                 preview_sql,
@@ -1415,22 +2521,37 @@ def _create_audit_task(
         )
         task_id = int(cursor.lastrowid)
     trace.add(
-        "audit.task_created",
-        f"写操作转为待审工单 #{task_id}",
-        detail={"taskId": task_id, "previewSql": preview_sql},
+        "human_approval_agent.run",
+        f"{operation.action} 操作进入人工确认工单 #{task_id}",
+        detail={
+            "taskId": task_id,
+            "action": operation.action,
+            "platform": task_platform,
+            "previewSql": preview_sql,
+            "previewCount": preview_count,
+        },
     )
     _log_operation(
         user_id,
-        action="update",
+        action=operation.action,
         raw_text=message,
         sql_text=preview_sql,
         status="pending",
-        detail={"taskId": task_id, "params": params},
+        detail={
+            "taskId": task_id,
+            "params": params,
+            "previewCount": preview_count,
+        },
+    )
+    confirm_message = (
+        f"已生成工单 #{task_id}，确认后将删除 {preview_count} 条记录，当前数据未修改。"
+        if preview_count is not None and operation.action == "delete"
+        else f"已生成工单 #{task_id}，必须由你人工确认后才会执行，当前数据未修改。"
     )
     return {
-        "status": "pending_approval",
+        "status": "awaiting_human_approval",
         "taskId": task_id,
-        "message": f"已生成待审工单 #{task_id}，审核通过前不会修改数据。",
+        "message": confirm_message,
         "task": get_audit_task(user_id, task_id),
     }
 
@@ -1461,7 +2582,34 @@ def _route_decision(message: str, latest: dict | None) -> dict[str, Any]:
         term in message for term in ("报告", "分析", "总结", "推荐")
     )
     reference = any(
-        term in message for term in ("这些", "上面的", "刚才", "这份", "当前数据", "已有数据")
+        term in message
+        for term in (
+            "这些",
+            "上面的",
+            "刚才",
+            "这份",
+            "当前数据",
+            "已有数据",
+            "那个",
+            "哪个",
+            "哪款",
+            "它们",
+        )
+    )
+    followup_analysis = any(
+        term in message
+        for term in (
+            "更划算",
+            "哪个好",
+            "哪个划算",
+            "比较一下",
+            "对比一下",
+            "怎么选",
+            "买哪个",
+            "选哪个",
+            "推荐哪个",
+            "值得买",
+        )
     )
     price_change = bool(
         re.search(r"降了|涨了|便宜了多少|降价|涨价|价格变化|降了多少|涨了多少", message)
@@ -1471,6 +2619,10 @@ def _route_decision(message: str, latest: dict | None) -> dict[str, Any]:
     )
     memory = bool(re.search(r"我以前|我之前|上次|之前买", message))
     buy = bool(re.search(r"我要买|想买|准备买|购买", message))
+    known_keyword = any(keyword in message for keyword in KNOWN_KEYWORDS)
+    compare_requested = any(
+        term in message for term in ("比价", "比较", "对比", "价格", "多少钱")
+    )
     platform_present = bool(_extract_platforms(message))
     query_signal = platform_present or bool(
         re.search(
@@ -1481,6 +2633,15 @@ def _route_decision(message: str, latest: dict | None) -> dict[str, Any]:
     keyword = _extract_keyword(message)
     if report_requested and latest and reference:
         return {"action": "report", "reason": "报告 + 有效黑板数据 + 指代上文"}
+    if (
+        followup_analysis
+        and latest
+        and (not keyword or keyword in str(latest.get("title") or ""))
+    ):
+        return {
+            "action": "report",
+            "reason": "指代已有结果，继续分析哪个更划算，不重新取数",
+        }
     if price_change:
         return {"action": "price_history", "reason": "价格变化优先"}
     if current_price:
@@ -1499,6 +2660,20 @@ def _route_decision(message: str, latest: dict | None) -> dict[str, Any]:
         return {"action": "report", "reason": "报告 + 已有数据 + 未提新商品"}
     if report_requested and not latest and not keyword:
         return {"action": "clarify_report", "reason": "要报告但没有数据或商品"}
+    if (
+        not buy
+        and not known_keyword
+        and not compare_requested
+        and not report_requested
+        and not query_signal
+        and not followup_analysis
+        and not price_change
+        and not memory
+    ):
+        return {
+            "action": "chat",
+            "reason": "没有比价、查库或报告意图，转聊天 Agent",
+        }
     return {
         "action": "compare_with_report" if report_requested else "compare",
         "reason": "默认走比价",
@@ -1507,137 +2682,1296 @@ def _route_decision(message: str, latest: dict | None) -> dict[str, Any]:
     }
 
 
+async def _llm_route_decision(
+    *,
+    user_id: str,
+    trace_id: str,
+    message: str,
+    latest: dict | None,
+    rule: dict[str, Any],
+    model_config: dict[str, Any] | None,
+) -> tuple[dict[str, Any], Any]:
+    if not model_connection(model_config):
+        return {**rule, "source": "rules"}, None
+    trace = PriceTrace(user_id, trace_id)
+    trace.add("route_agent.llm_start", "路由 Agent 请求模型进行多 Agent 路由")
+    latest_summary = (
+        {
+            "title": latest.get("title"),
+            "kind": latest.get("kind"),
+            "rowCount": len(latest.get("rows") or []),
+            "freshness": latest.get("freshness"),
+        }
+        if latest
+        else None
+    )
+    allowed = [
+        "compare",
+        "compare_with_report",
+        "query",
+        "query_with_report",
+        "price_history",
+        "history_memory",
+        "report",
+        "clarify_report",
+    ]
+    prompt = [
+        SystemMessage(
+            content=(
+                "你是比价多 Agent 项目的编排路由器。只输出一个 JSON 对象，不要输出解释。"
+                f"允许的 action: {allowed}。"
+                "audit 写操作只允许由确定性规则识别，你不要自行返回 audit。"
+                "需要购买/比价选 compare，需要查库条件选 query，价格变化选 price_history，"
+                "指代已有数据且要报告选 report，已有数据直接分析选 report。"
+                "compare 可返回 keyword 和 filters；filters 支持 "
+                "priceMin/priceMax/scoreMin/salesMin。"
+                '格式示例：{"action":"compare","keyword":"袜子",'
+                '"filters":{"priceMin":null,"priceMax":100,"scoreMin":null,"salesMin":null},'
+                '"reason":"用户在购买前比价"}'
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"用户消息：{message}\n"
+                f"规则初判：{json.dumps(rule, ensure_ascii=False)}\n"
+                f"黑板摘要：{json.dumps(latest_summary, ensure_ascii=False)}"
+            )
+        ),
+    ]
+    completion = await complete_llm(
+        prompt,
+        temperature=0.0,
+        max_tokens=500,
+        model_config=model_config,
+    )
+    if completion.fallback:
+        trace.add(
+            "route_agent.llm_fallback",
+            "模型路由失败，回退规则",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="route_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="model_call_failed",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule, "source": "rules_fallback"}, completion
+    _record_price_model_call(user_id, trace_id, "route", completion)
+    payload = _extract_json_object(completion.content)
+    if not payload or payload.get("action") not in allowed:
+        trace.add(
+            "route_agent.llm_fallback",
+            "模型返回非法路由，回退规则",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="route_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="invalid_route_json",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule, "source": "rules_fallback"}, completion
+
+    guarded_rules = {"price_history", "history_memory", "audit"}
+    action = (
+        rule["action"]
+        if rule.get("action") in guarded_rules
+        else str(payload["action"])
+    )
+    keyword = _clean_model_text(payload.get("keyword"), 40)
+    if not keyword:
+        keyword = str(rule.get("keyword") or _extract_keyword(message) or "")
+    raw_filters = payload.get("filters")
+    model_filters = raw_filters if isinstance(raw_filters, dict) else {}
+    rule_filters = rule.get("filters") or {}
+    filters: dict[str, Any] = {}
+    for key in ("priceMin", "priceMax", "scoreMin", "salesMin"):
+        rule_value = rule_filters.get(key)
+        filters[key] = (
+            rule_value
+            if rule_value is not None
+            else _optional_number(model_filters.get(key))
+        )
+    if (
+        filters.get("priceMin") is not None
+        and filters.get("priceMax") is not None
+        and filters["priceMin"] > filters["priceMax"]
+    ):
+        filters["priceMin"], filters["priceMax"] = (
+            filters["priceMax"],
+            filters["priceMin"],
+        )
+    decision = {
+        **rule,
+        "action": action,
+        "keyword": keyword,
+        "filters": filters,
+        "reason": f"模型路由：{str(payload.get('reason') or '')[:160]}",
+        "source": "llm",
+    }
+    trace.add(
+        "route_agent.llm_call",
+        f"模型选择 {action}",
+        detail={
+            **_llm_trace_detail(
+                agent="route_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="accepted",
+                parsed={
+                    "action": action,
+                    "keyword": keyword,
+                    "filters": filters,
+                },
+            ),
+            "action": action,
+            "keyword": keyword,
+            "filters": filters,
+            "used_model": True,
+        },
+        duration_ms=completion.latency_ms,
+    )
+    return decision, completion
+
+
+def _completed_agents(state: PriceGraphState) -> list[str]:
+    return [
+        str(item.get("agent") or "")
+        for item in state.get("execution_history") or []
+    ]
+
+
+def _rule_main_decision(state: PriceGraphState) -> dict[str, Any]:
+    message = state["message"]
+    latest = state.get("latest")
+    history = list(state.get("execution_history") or [])
+    completed = _completed_agents(state)
+    iteration = int(state.get("main_iteration") or 0)
+    if iteration >= 8:
+        return {
+            "next": "finalize",
+            "keyword": None,
+            "filters": {},
+            "reason": "达到主 Agent 最大循环次数，输出当前结果",
+            "source": "rules",
+        }
+    if _has_write_intent(message) and "human_approval_agent" not in completed:
+        return {
+            "next": "human_approval_agent",
+            "keyword": None,
+            "filters": {},
+            "reason": "写操作必须人工确认",
+            "source": "rules",
+        }
+    if history and state.get("status") in {"clarify", "error"}:
+        return {
+            "next": "finalize",
+            "keyword": None,
+            "filters": {},
+            "reason": "子 Agent 需要补充信息，结束本轮",
+            "source": "rules",
+        }
+    rule = _route_decision(message, latest)
+    action = rule["action"]
+    if not history:
+        mapping = {
+            "audit": "human_approval_agent",
+            "compare": "compare_agent",
+            "compare_with_report": "compare_agent",
+            "query": "query_agent",
+            "query_with_report": "query_agent",
+            "price_history": "price_history_agent",
+            "history_memory": "history_memory_agent",
+            "report": "report_agent",
+            "clarify_report": "clarify",
+            "chat": "chat_agent",
+        }
+        next_agent = mapping.get(action, "compare_agent")
+        return {
+            "next": next_agent,
+            "keyword": str(rule.get("keyword") or ""),
+            "filters": rule.get("filters") or {},
+            "reason": rule.get("reason") or "规则选择子 Agent",
+            "source": "rules",
+        }
+    if "human_approval_agent" in completed:
+        next_agent = "finalize"
+    elif "report_agent" in completed:
+        next_agent = "finalize"
+    elif any(
+        agent in completed
+        for agent in ("price_history_agent", "history_memory_agent")
+    ):
+        next_agent = "finalize"
+    elif state.get("data") and action in {
+        "compare_with_report",
+        "query_with_report",
+    } and "report_agent" not in completed:
+        next_agent = "report_agent"
+    else:
+        next_agent = "finalize"
+    return {
+        "next": next_agent,
+        "keyword": str(rule.get("keyword") or ""),
+        "filters": rule.get("filters") or {},
+        "reason": "子 Agent 已返回，主 Agent 判断下一步",
+        "source": "rules",
+    }
+
+
+async def _llm_main_decision(
+    *,
+    user_id: str,
+    trace_id: str,
+    state: PriceGraphState,
+    model_config: dict[str, Any] | None,
+) -> tuple[dict[str, Any], Any]:
+    rule_decision = _rule_main_decision(state)
+    if not model_connection(model_config):
+        return rule_decision, None
+    trace = PriceTrace(user_id, trace_id)
+    iteration = int(state.get("main_iteration") or 0) + 1
+    history = list(state.get("execution_history") or [])
+    latest = state.get("latest")
+    data = state.get("data")
+    completed = _completed_agents(state)
+    trace.add(
+        "main_agent.llm_start",
+        f"主 Agent 第 {iteration} 轮判断下一步",
+        detail={
+            "agent": "main_agent",
+            "iteration": iteration,
+            "completedAgents": completed,
+        },
+    )
+    latest_summary = (
+        {
+            "title": latest.get("title"),
+            "kind": latest.get("kind"),
+            "rowCount": len(latest.get("rows") or []),
+            "freshness": latest.get("freshness"),
+        }
+        if latest
+        else None
+    )
+    current_data_summary = (
+        {
+            "title": data.get("title"),
+            "kind": data.get("kind"),
+            "rowCount": len(data.get("rows") or []),
+        }
+        if data
+        else None
+    )
+    recent_dialog = [
+        {
+            "role": str(item.get("role") or ""),
+            "content": str(item.get("content") or "")[:500],
+        }
+        for item in list(state.get("history") or [])[-8:]
+    ]
+    allowed_next = [
+        "compare_agent",
+        "query_agent",
+        "price_history_agent",
+        "history_memory_agent",
+        "report_agent",
+        "chat_agent",
+        "human_approval_agent",
+        "clarify",
+        "finalize",
+    ]
+    prompt = [
+        SystemMessage(
+            content=(
+                "你是比价多 Agent 的主 Agent（Supervisor）。"
+                "你负责接收输入、根据意图选择子 Agent，并在子 Agent 返回后根据执行历史和当前结果"
+                "决定继续调用子 Agent 还是 finalize。只输出一个 JSON 对象。"
+                f"next 仅允许：{allowed_next}。"
+                "业务流程：比较请求可先 compare_agent，再 report_agent；"
+                "查库+报告先 query_agent，再 report_agent；"
+                "报告请求调用 report_agent；写操作必须调用 human_approval_agent；"
+                "没有比价、查库、报告或历史诉求时调用 chat_agent；"
+                "同一子 Agent 不重复调用；完成后必须 finalize。"
+                "价格变化用 price_history_agent，历史回忆用 history_memory_agent。"
+                '格式：{"next":"report_agent","keyword":"袜子",'
+                '"filters":{"priceMin":null,"priceMax":null,"scoreMin":null,"salesMin":null},'
+                '"reason":"已有查询结果，用户要求报告"}'
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"用户输入：{state['message']}\n"
+                f"最近对话：{json.dumps(recent_dialog, ensure_ascii=False)}\n"
+                f"规则建议：{json.dumps(rule_decision, ensure_ascii=False)}\n"
+                f"黑板摘要：{json.dumps(latest_summary, ensure_ascii=False)}\n"
+                f"当前执行结果：{json.dumps(current_data_summary, ensure_ascii=False)}\n"
+                f"执行历史：{json.dumps(history, ensure_ascii=False)}\n"
+                f"已完成 Agent：{json.dumps(completed, ensure_ascii=False)}"
+            )
+        ),
+    ]
+    completion = await complete_llm(
+        prompt,
+        temperature=0.0,
+        max_tokens=600,
+        model_config=model_config,
+    )
+    if completion.fallback:
+        trace.add(
+            "main_agent.llm_fallback",
+            "主 Agent 模型调用失败，回退规则调度",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="main_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="model_call_failed",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_decision, "source": "rules_fallback"}, completion
+    _record_price_model_call(user_id, trace_id, "main", completion)
+    payload = _extract_json_object(completion.content)
+    if not payload:
+        trace.add(
+            "main_agent.llm_fallback",
+            "主 Agent 返回非法 JSON，回退规则调度",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="main_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="invalid_json",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_decision, "source": "rules_fallback"}, completion
+    try:
+        decision = MainAgentDecision.model_validate(payload)
+    except ValidationError:
+        trace.add(
+            "main_agent.llm_fallback",
+            "主 Agent 决策未通过 Pydantic 校验，回退规则调度",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="main_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="pydantic_failed",
+                parsed=payload,
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_decision, "source": "rules_fallback"}, completion
+
+    next_agent = decision.next
+    validation = "pydantic_passed"
+    if (
+        _has_write_intent(state["message"])
+        and "human_approval_agent" not in completed
+    ):
+        next_agent = "human_approval_agent"
+        validation = "forced_human_approval"
+    elif (
+        "human_approval_agent" in completed
+        or "report_agent" in completed
+        or "price_history_agent" in completed
+        or "history_memory_agent" in completed
+    ):
+        next_agent = "finalize"
+        validation = "guard_cycle_complete"
+    elif rule_decision["next"] == "report_agent" and next_agent != "report_agent":
+        next_agent = "report_agent"
+        validation = "guard_report_required"
+    elif rule_decision["next"] == "chat_agent" and next_agent != "chat_agent":
+        next_agent = "chat_agent"
+        validation = "guard_chat_fallback"
+    elif rule_decision["next"] == "finalize":
+        next_agent = "finalize"
+        validation = "guard_cycle_complete"
+    elif next_agent in completed and next_agent not in {"finalize", "clarify"}:
+        next_agent = rule_decision["next"]
+        validation = "guard_avoid_repeat"
+    elif (
+        not history
+        and next_agent in {"finalize", "clarify"}
+        and rule_decision["next"] not in {"finalize", "clarify"}
+    ):
+        next_agent = rule_decision["next"]
+        validation = "guard_prevent_early_finish"
+    elif iteration >= 8:
+        next_agent = "finalize"
+        validation = "max_iterations"
+
+    keyword = decision.keyword or str(rule_decision.get("keyword") or "")
+    filters = decision.filters.model_dump()
+    runtime_decision = {
+        "next": next_agent,
+        "keyword": keyword,
+        "filters": filters,
+        "reason": decision.reason or rule_decision.get("reason", ""),
+        "source": "llm",
+    }
+    trace.add(
+        "main_agent.llm_call",
+        f"主 Agent 第 {iteration} 轮选择 {next_agent}",
+        detail={
+            **_llm_trace_detail(
+                agent="main_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation=validation,
+                parsed=decision.model_dump(),
+            ),
+            "iteration": iteration,
+            "selectedAgent": next_agent,
+        },
+        duration_ms=completion.latency_ms,
+    )
+    return runtime_decision, completion
+
+
+def _validate_model_query_plan(
+    payload: dict[str, Any],
+    message: str,
+) -> dict[str, Any] | None:
+    try:
+        model = ModelQueryPlan.model_validate(payload)
+    except ValidationError:
+        return None
+    if _is_count_query(message) and model.queryMode != "count":
+        return None
+    missing: list[str] = []
+    if "或" in message or "或者" in message:
+        missing.append("请说明多个平台或条件是要同时满足还是任一满足")
+    if not model.platform:
+        missing.append("要查询哪个平台：淘宝、拼多多还是京东？")
+    effective_keyword = None if model.recordId is not None else model.keyword
+    if (
+        model.queryMode == "list"
+        and not effective_keyword
+        and model.recordId is None
+    ):
+        missing.append("要查询什么商品？")
+    if model.needClarify and model.clarifyQuestion:
+        missing = [model.clarifyQuestion.strip()]
+    return {
+        "platforms": [model.platform] if model.platform else [],
+        "recordId": model.recordId,
+        "keyword": effective_keyword or "",
+        "queryMode": model.queryMode,
+        "expectedCount": model.expectedCount,
+        "priceMin": model.priceMin,
+        "priceMax": model.priceMax,
+        "priceMinExclusive": model.priceMinExclusive,
+        "priceMaxExclusive": model.priceMaxExclusive,
+        "scoreMin": model.scoreMin,
+        "scoreExclusive": model.scoreExclusive,
+        "salesMin": model.salesMin,
+        "sort": model.sort,
+        "limit": model.limit,
+        "hours": model.hours,
+        "missing": missing,
+    }
+
+
+async def _query_plan_with_model(
+    *,
+    user_id: str,
+    trace: PriceTrace,
+    text: str,
+    model_config: dict[str, Any] | None,
+) -> tuple[dict[str, Any], Any]:
+    rule_plan = parse_query_plan(text)
+    if not model_connection(model_config):
+        return {**rule_plan, "source": "rules"}, None
+    trace.add("query_agent.llm_start", "查库 Agent 请求模型解析自然语言条件")
+    prompt = [
+        SystemMessage(
+            content=(
+                "你是查库 Agent 的条件解析器。只输出 JSON，不生成 SQL。"
+                "平台仅允许 taobao/pdd/jd 或 null；"
+                "sort 仅允许 price_asc/price_desc/score_desc/sales_desc/latest/null；"
+                "limit 最大 200；条件之间只支持 AND。"
+                "若用户提到多个平台或“或”，必须返回 needClarify=true。"
+                "询问有多少条/多少商品/有 N 条吗时，queryMode 必须是 count，"
+                "有明确验证数字时填入 expectedCount；count 模式 keyword 可为 null。"
+                "按记录 ID 查询时填写 recordId，此时 keyword 可为 null。"
+                "JSON 字段：platform, recordId, keyword, queryMode, expectedCount, "
+                "priceMin, priceMax, priceMinExclusive, priceMaxExclusive, scoreMin, "
+                "scoreExclusive, salesMin, sort, limit, hours, needClarify, clarifyQuestion。"
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"用户原话：{text}\n"
+                f"规则解析：{json.dumps(rule_plan, ensure_ascii=False)}"
+            )
+        ),
+    ]
+    completion = await complete_llm(
+        prompt,
+        temperature=0.0,
+        max_tokens=500,
+        model_config=model_config,
+    )
+    if completion.fallback:
+        trace.add(
+            "query_agent.llm_fallback",
+            "模型条件解析失败，回退规则",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="query_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="model_call_failed",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_plan, "source": "rules_fallback"}, completion
+    _record_price_model_call(user_id, trace.trace_id, "query-plan", completion)
+    payload = _extract_json_object(completion.content)
+    if not payload:
+        trace.add(
+            "query_agent.llm_fallback",
+            "模型返回非法 JSON，回退规则",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="query_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="invalid_json",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_plan, "source": "rules_fallback"}, completion
+    plan = _validate_model_query_plan(payload, text)
+    if plan is None:
+        trace.add(
+            "query_agent.llm_fallback",
+            "模型条件未通过 Pydantic 校验，回退规则",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="query_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="pydantic_failed",
+                parsed=payload,
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return {**rule_plan, "source": "rules_fallback"}, completion
+    plan["source"] = "llm"
+    trace.add(
+        "query_agent.llm_call",
+        "模型解析为结构化查询条件",
+        detail={
+            **_llm_trace_detail(
+                agent="query_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="pydantic_passed",
+                parsed=plan,
+            ),
+            "platforms": plan["platforms"],
+            "keyword": plan["keyword"],
+            "priceMin": plan["priceMin"],
+            "priceMax": plan["priceMax"],
+            "scoreMin": plan["scoreMin"],
+            "sort": plan["sort"],
+            "limit": plan["limit"],
+            "missing": plan["missing"],
+        },
+        duration_ms=completion.latency_ms,
+    )
+    return plan, completion
+
+
+_REPORT_NUMBER_PATTERN = re.compile(r"(?<![A-Za-z])-?\d+(?:\.\d+)?%?")
+
+
+async def _polish_report_with_model(
+    *,
+    template: str,
+    data: dict[str, Any],
+    user_id: str,
+    trace: PriceTrace,
+    model_config: dict[str, Any] | None,
+) -> str:
+    if not model_connection(model_config):
+        return template
+    trace.add("report_agent.llm_start", "报告 Agent 请求模型润色报告")
+    prompt = [
+        SystemMessage(
+            content=(
+                "你是报告 Agent 的表达润色器。必须保留四个二级标题："
+                "## 结论、## 对比、## 建议、## 风险。"
+                "只能润色语言，严禁新增、删除或修改任何数字，"
+                "所有数字必须原样来自给定模板和事实数据；不得编造结论。"
+                "只输出最终 Markdown 报告。"
+            )
+        ),
+        HumanMessage(
+            content=(
+                f"事实数据：{json.dumps(data.get('facts') or {}, ensure_ascii=False)}\n\n"
+                f"待润色报告：\n{template}"
+            )
+        ),
+    ]
+    completion = await complete_llm(
+        prompt,
+        temperature=0.1,
+        max_tokens=1400,
+        model_config=model_config,
+    )
+    if completion.fallback:
+        trace.add(
+            "report_agent.llm_fallback",
+            "模型润色失败，保留模板报告",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="report_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="model_call_failed",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return template
+    _record_price_model_call(user_id, trace.trace_id, "report-polish", completion)
+    polished = completion.content.strip()
+    headings = ("## 结论", "## 对比", "## 建议", "## 风险")
+    if len(polished) < 80 or any(heading not in polished for heading in headings):
+        trace.add(
+            "report_agent.llm_fallback",
+            "模型输出缺少固定结构，保留模板报告",
+            level="warn",
+            detail=_llm_trace_detail(
+                agent="report_agent",
+                messages=prompt,
+                completion=completion,
+                model_config=model_config,
+                validation="headings_failed",
+            ),
+            duration_ms=completion.latency_ms,
+        )
+        return template
+    template_numbers = set(_REPORT_NUMBER_PATTERN.findall(template))
+    polished_numbers = set(_REPORT_NUMBER_PATTERN.findall(polished))
+    if not polished_numbers.issubset(template_numbers):
+        trace.add(
+            "report_agent.llm_fallback",
+            "模型润色引入模板外数字，已回退模板",
+            level="warn",
+            detail={
+                **_llm_trace_detail(
+                    agent="report_agent",
+                    messages=prompt,
+                    completion=completion,
+                    model_config=model_config,
+                    validation="numbers_failed",
+                ),
+                "unexpectedNumbers": sorted(polished_numbers - template_numbers),
+            },
+            duration_ms=completion.latency_ms,
+        )
+        return template
+    trace.add(
+        "report_agent.llm_call",
+        "模型完成报告润色且数字校验通过",
+        detail=_llm_trace_detail(
+            agent="report_agent",
+            messages=prompt,
+            completion=completion,
+            model_config=model_config,
+            validation="numbers_passed",
+        ),
+        duration_ms=completion.latency_ms,
+    )
+    return polished
+
+
+def _state_trace(state: PriceGraphState) -> PriceTrace:
+    return PriceTrace(state["user_id"], state["trace_id"])
+
+
+def _append_execution(
+    state: PriceGraphState,
+    agent: str,
+    status: str,
+    summary: str,
+) -> list[dict[str, Any]]:
+    return [
+        *list(state.get("execution_history") or []),
+        {
+            "agent": agent,
+            "status": status,
+            "summary": summary[:300],
+        },
+    ]
+
+
+async def _main_agent_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    latest = state.get("latest")
+    if latest is None and not state.get("execution_history"):
+        latest = read_blackboard(state["user_id"], state["session_key"])
+    decision_state: PriceGraphState = {**state, "latest": latest}
+    decision, _completion = await _llm_main_decision(
+        user_id=state["user_id"],
+        trace_id=state["trace_id"],
+        state=decision_state,
+        model_config=state.get("model_config"),
+    )
+    iteration = int(state.get("main_iteration") or 0) + 1
+    trace.add(
+        "main_agent.decision",
+        f"主 Agent 第 {iteration} 轮选择 {decision['next']}",
+        detail={
+            **decision,
+            "selectedAgent": decision["next"],
+            "iteration": iteration,
+            "completedAgents": _completed_agents(state),
+        },
+    )
+    return {
+        "latest": latest,
+        "active_task": decision,
+        "next_agent": str(decision["next"]),
+        "main_iteration": iteration,
+    }
+
+
+async def _audit_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    result = _create_audit_task(state["user_id"], state["message"], trace)
+    history = _append_execution(
+        state,
+        "human_approval_agent",
+        "ok" if result else "clarify",
+        (result or {}).get("message", "等待人工确认"),
+    )
+    if result is None:
+        return {
+            "status": "clarify",
+            "which_agent": "human_approval",
+            "message_text": "没有识别到可执行的写操作。",
+            "execution_history": history,
+        }
+    if result.get("status") == "clarify":
+        return {
+            "status": "clarify",
+            "which_agent": "human_approval",
+            "message_text": result["message"],
+            "execution_history": history,
+        }
+    return {
+        "status": "awaiting_human_approval",
+        "which_agent": "human_approval",
+        "data": result.get("task"),
+        "message_text": result["message"],
+        "execution_history": history,
+    }
+
+
+async def _compare_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    decision = state.get("active_task") or {}
+    keyword = str(decision.get("keyword") or _extract_keyword(state["message"]) or "")
+    if not keyword:
+        trace.add(
+            "compare_agent.run",
+            "比价 Agent 需要商品关键词",
+            detail={"status": "clarify", "keyword": ""},
+            level="warn",
+        )
+        return {
+            "status": "clarify",
+            "which_agent": "compare",
+            "message_text": "要比较什么商品？请告诉我商品名称。",
+            "execution_history": _append_execution(
+                state,
+                "compare_agent",
+                "clarify",
+                "缺少比较商品",
+            ),
+        }
+    data = await compare_agent(
+        state["user_id"],
+        keyword,
+        top_k=10,
+        filters=decision.get("filters") or {},
+        trace=trace,
+    )
+    write_blackboard(state["user_id"], state["session_key"], data)
+    trace.add(
+        "compare_agent.run",
+        f"比价 Agent 完成 {keyword} 三平台检索",
+        detail={
+            "keyword": keyword,
+            "filters": decision.get("filters") or {},
+            "platformCounts": {
+                platform: len(rows)
+                for platform, rows in (data.get("groups") or {}).items()
+            },
+            "rowCount": len(data.get("rows") or []),
+            "errors": data.get("errors") or [],
+            "elapsedMs": data.get("elapsed"),
+            "status": "ok",
+        },
+        duration_ms=data.get("elapsed"),
+    )
+    return {
+        "data": data,
+        "data_text": data.get("dataText", ""),
+        "status": "ok",
+        "which_agent": "compare",
+        "execution_history": _append_execution(
+            state,
+            "compare_agent",
+            "ok",
+            f"完成 {keyword} 三平台比价，共 {len(data.get('rows') or [])} 条",
+        ),
+    }
+
+
+async def _query_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    result = await query_agent(
+        state["user_id"],
+        state["message"],
+        trace=trace,
+        model_config=state.get("model_config"),
+    )
+    if result["status"] == "clarify":
+        trace.add(
+            "query_agent.run",
+            "查库 Agent 需要补充条件",
+            detail={
+                "status": "clarify",
+                "message": result["message"],
+            },
+            level="warn",
+        )
+        return {
+            "status": "clarify",
+            "which_agent": "query",
+            "message_text": result["message"],
+            "execution_history": _append_execution(
+                state,
+                "query_agent",
+                "clarify",
+                result["message"],
+            ),
+        }
+    data = result.get("data")
+    if data:
+        write_blackboard(state["user_id"], state["session_key"], data)
+    trace.add(
+        "query_agent.run",
+        (
+            f"查库 Agent 统计到 {data.get('count')} 条商品数据"
+            if (data or {}).get("rowType") == "count"
+            else f"查库 Agent 返回 {len((data or {}).get('rows') or [])} 条"
+        ),
+        detail={
+            "status": result["status"],
+            "rowCount": len((data or {}).get("rows") or []),
+            "queryMode": (data or {}).get("queryMode", "list"),
+            "count": (data or {}).get("count"),
+            "answer": (data or {}).get("answerText"),
+            "sql": (data or {}).get("sql"),
+            "title": (data or {}).get("title"),
+            "elapsedMs": (data or {}).get("elapsed"),
+        },
+        duration_ms=(data or {}).get("elapsed"),
+    )
+    return {
+        "status": result["status"],
+        "which_agent": "query",
+        "data": data,
+        "data_text": (data or {}).get("dataText", ""),
+        "message_text": result.get("message", ""),
+        "execution_history": _append_execution(
+            state,
+            "query_agent",
+            result["status"],
+            f"查库返回 {len((data or {}).get('rows') or [])} 条",
+        ),
+    }
+
+
+async def _price_history_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    result = query_price_changes(state["user_id"], state["message"], trace=trace)
+    if result.get("data"):
+        write_blackboard(state["user_id"], state["session_key"], result["data"])
+    trace.add(
+        "query_agent.run",
+        f"查库 Agent 价格历史返回 {len((result.get('data') or {}).get('rows') or [])} 条",
+        detail={
+            "path": "price_history",
+            "status": result["status"],
+            "rowCount": len((result.get("data") or {}).get("rows") or []),
+        },
+    )
+    return {
+        "status": result["status"],
+        "which_agent": "query",
+        "data": result.get("data"),
+        "data_text": (result.get("data") or {}).get("dataText", ""),
+        "message_text": result.get("message", ""),
+        "execution_history": _append_execution(
+            state,
+            "price_history_agent",
+            result["status"],
+            f"价格历史返回 {len((result.get('data') or {}).get('rows') or [])} 条",
+        ),
+    }
+
+
+async def _history_memory_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    result = query_memory(state["user_id"], state["message"], trace=trace)
+    if result.get("data"):
+        write_blackboard(state["user_id"], state["session_key"], result["data"])
+    trace.add(
+        "query_agent.run",
+        f"查库 Agent 历史商品返回 {len((result.get('data') or {}).get('rows') or [])} 条",
+        detail={
+            "path": "history_memory",
+            "status": result["status"],
+            "rowCount": len((result.get("data") or {}).get("rows") or []),
+        },
+    )
+    return {
+        "status": result["status"],
+        "which_agent": "query",
+        "data": result.get("data"),
+        "data_text": (result.get("data") or {}).get("dataText", ""),
+        "message_text": result.get("message", ""),
+        "execution_history": _append_execution(
+            state,
+            "history_memory_agent",
+            result["status"],
+            f"历史商品返回 {len((result.get('data') or {}).get('rows') or [])} 条",
+        ),
+    }
+
+
+async def _report_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    data = state.get("data") or state.get("latest")
+    if not data:
+        trace.add(
+            "report_agent.run",
+            "报告 Agent 缺少可分析数据",
+            detail={"status": "clarify"},
+            level="warn",
+        )
+        return {
+            "status": "clarify",
+            "which_agent": "report",
+            "message_text": "要分析什么商品？请先提供商品名，或先完成一次比价。",
+            "execution_history": _append_execution(
+                state,
+                "report_agent",
+                "clarify",
+                "缺少可分析数据",
+            ),
+        }
+    report_text = await report_agent(
+        data,
+        user_id=state["user_id"],
+        trace=trace,
+        model_config=state.get("model_config"),
+    )
+    trace.add(
+        "report_agent.run",
+        f"报告 Agent 生成《{data.get('title', '当前数据')}》四段报告",
+        detail={
+            "title": data.get("title"),
+            "rowCount": len(_all_rows(data)),
+            "report": report_text,
+            "status": "ok",
+        },
+    )
+    return {
+        "data": data,
+        "data_text": data.get("dataText", ""),
+        "report_text": report_text,
+        "which_agent": "report",
+        "status": "ok",
+        "execution_history": _append_execution(
+            state,
+            "report_agent",
+            "ok",
+            f"生成 {data.get('title', '当前数据')} 四段报告",
+        ),
+    }
+
+
+def _fallback_chat_answer(message: str) -> str:
+    if any(term in message for term in ("能做什么", "怎么用", "功能", "帮助")):
+        return (
+            "我可以帮你比较淘宝、拼多多、京东商品价格，按条件查询当前账号的商品数据库，"
+            "查询价格历史，或对已有数据生成四段分析报告。你也可以直接和我闲聊。"
+        )
+    return (
+        "你好，我是比价助手的聊天 Agent。你可以让我比较商品、查询数据库、查看价格变化或生成报告；"
+        "如果只是普通问题，也可以直接和我聊。"
+    )
+
+
+async def _chat_agent_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    conversation = list(state.get("history") or [])[-8:]
+    prompt = [
+        SystemMessage(
+            content=(
+                "你是 MyAgentMind 比价多 Agent 系统中的聊天 Agent。"
+                "当用户没有比价、查库、价格历史或报告意图时，你负责自然对话和介绍系统能力。"
+                "不要编造任何商品价格、销量、库存或平台数据；涉及这些内容时应提示主 Agent 调用对应数据 Agent。"
+                "回答简洁、友好，并结合最近对话上下文。"
+            )
+        )
+    ]
+    for item in conversation:
+        content = str(item.get("content") or "").strip()
+        if not content:
+            continue
+        if item.get("role") == "assistant":
+            prompt.append(AIMessage(content=content))
+        else:
+            prompt.append(HumanMessage(content=content))
+    prompt.append(HumanMessage(content=state["message"]))
+    used_model = False
+    answer = _fallback_chat_answer(state["message"])
+    if model_connection(state.get("model_config")):
+        completion = await complete_llm(
+            prompt,
+            temperature=0.4,
+            max_tokens=800,
+            model_config=state.get("model_config"),
+        )
+        _record_price_model_call(
+            state["user_id"],
+            state["trace_id"],
+            "chat",
+            completion,
+        )
+        if not completion.fallback and completion.content.strip():
+            answer = completion.content.strip()
+            used_model = True
+            trace.add(
+                "chat_agent.llm_call",
+                "聊天 Agent 调用模型生成回复",
+                detail=_llm_trace_detail(
+                    agent="chat_agent",
+                    messages=prompt,
+                    completion=completion,
+                    model_config=state.get("model_config"),
+                    validation="accepted",
+                ),
+                duration_ms=completion.latency_ms,
+            )
+        else:
+            trace.add(
+                "chat_agent.llm_fallback",
+                "聊天 Agent 模型不可用，使用本地兜底",
+                level="warn",
+                detail=_llm_trace_detail(
+                    agent="chat_agent",
+                    messages=prompt,
+                    completion=completion,
+                    model_config=state.get("model_config"),
+                    validation="model_call_failed",
+                ),
+                duration_ms=completion.latency_ms,
+            )
+    trace.add(
+        "chat_agent.run",
+        "聊天 Agent 生成通用回复",
+        detail={
+            "status": "ok",
+            "answer": answer,
+            "usedModel": used_model,
+        },
+    )
+    return {
+        "status": "ok",
+        "which_agent": "chat",
+        "message_text": answer,
+        "execution_history": _append_execution(
+            state,
+            "chat_agent",
+            "ok",
+            "聊天 Agent 完成回复",
+        ),
+    }
+
+
+async def _clarify_node(state: PriceGraphState) -> dict[str, Any]:
+    return {
+        "status": "clarify",
+        "which_agent": "main_agent",
+        "message_text": "要分析什么商品？请先提供商品名，或先完成一次比价。",
+        "execution_history": _append_execution(
+            state,
+            "main_agent",
+            "clarify",
+            "缺少必要信息",
+        ),
+    }
+
+
+def _aggregate_which_agent(state: PriceGraphState) -> str:
+    completed = set(_completed_agents(state))
+    if "human_approval_agent" in completed:
+        return "human_approval"
+    if "compare_agent" in completed and "report_agent" in completed:
+        return "compare+report"
+    if "query_agent" in completed and "report_agent" in completed:
+        return "query+report"
+    if "compare_agent" in completed:
+        return "compare"
+    if "query_agent" in completed or "price_history_agent" in completed or "history_memory_agent" in completed:
+        return "query"
+    if "report_agent" in completed:
+        return "report"
+    if "chat_agent" in completed:
+        return "chat"
+    return str(state.get("which_agent") or "main_agent")
+
+
+async def _finalize_node(state: PriceGraphState) -> dict[str, Any]:
+    trace = _state_trace(state)
+    which_agent = _aggregate_which_agent(state)
+    response = _response(
+        status=state.get("status", "ok"),
+        which_agent=which_agent,
+        trace_id=state["trace_id"],
+        data=state.get("data"),
+        data_text=state.get("data_text", ""),
+        report_text=state.get("report_text", ""),
+        message=state.get("message_text", ""),
+    )
+    trace.add(
+        "output.response",
+        "主 Agent 完成循环并输出最终结果",
+        detail={
+            "iterations": state.get("main_iteration", 0),
+            "completedAgents": _completed_agents(state),
+            "which_agent": which_agent,
+            "status": response["status"],
+            "hasData": bool(response.get("data")),
+            "hasReport": bool(response.get("report_text")),
+        },
+    )
+    return {"response": response}
+
+
+def _main_route(state: PriceGraphState) -> str:
+    return str(state.get("next_agent") or "finalize")
+
+
+def _build_price_graph():
+    graph = StateGraph(PriceGraphState)
+    graph.add_node("main_agent", _main_agent_node)
+    graph.add_node("human_approval_agent", _audit_node)
+    graph.add_node("compare_agent", _compare_node)
+    graph.add_node("query_agent", _query_node)
+    graph.add_node("price_history_agent", _price_history_node)
+    graph.add_node("history_memory_agent", _history_memory_node)
+    graph.add_node("report_agent", _report_node)
+    graph.add_node("chat_agent", _chat_agent_node)
+    graph.add_node("clarify", _clarify_node)
+    graph.add_node("finalize", _finalize_node)
+    graph.add_edge(START, "main_agent")
+    graph.add_conditional_edges(
+        "main_agent",
+        _main_route,
+        {
+            "human_approval_agent": "human_approval_agent",
+            "compare_agent": "compare_agent",
+            "query_agent": "query_agent",
+            "price_history_agent": "price_history_agent",
+            "history_memory_agent": "history_memory_agent",
+            "report_agent": "report_agent",
+            "chat_agent": "chat_agent",
+            "clarify": "clarify",
+            "finalize": "finalize",
+        },
+    )
+    for agent_node in (
+        "human_approval_agent",
+        "compare_agent",
+        "query_agent",
+        "price_history_agent",
+        "history_memory_agent",
+        "report_agent",
+        "chat_agent",
+    ):
+        graph.add_edge(agent_node, "main_agent")
+    graph.add_edge("clarify", "finalize")
+    graph.add_edge("finalize", END)
+    return graph.compile()
+
+
+price_agent_graph = _build_price_graph()
+
+
 async def handle_chat(
     user_id: str,
     message: str,
     *,
     session_key: str = "default",
+    model_config: dict[str, Any] | None = None,
+    history: list[dict[str, str]] | None = None,
 ) -> dict:
-    trace = PriceTrace(user_id)
-    started = time.perf_counter()
-    trace.add("http.request", message[:200], detail={"message": message})
+    trace_id = _trace_id()
+    trace = PriceTrace(user_id, trace_id)
+    trace.add(
+        "http.request",
+        message[:200],
+        detail={"message": message, "framework": "langgraph"},
+    )
     ensure_demo_catalog(user_id)
-    audit = _create_audit_task(user_id, message, trace)
-    if audit is not None:
-        if audit.get("status") == "clarify":
-            response = _response(
-                status="clarify",
-                which_agent="audit",
-                trace_id=trace.trace_id,
-                message=audit["message"],
-            )
-        else:
-            response = _response(
-                status="pending_approval",
-                which_agent="audit",
-                trace_id=trace.trace_id,
-                data=audit.get("task"),
-                message=audit["message"],
-            )
-        trace.add("http.response", "HTTP 响应完成", duration_ms=int((time.perf_counter() - started) * 1000))
-        return response
-
-    latest = read_blackboard(user_id, session_key)
-    decision = _route_decision(message, latest)
-    trace.add("route.decide", f"路由到 {decision['action']}", detail=decision)
-    action = decision["action"]
-    if action == "clarify_report":
-        response = _response(
-            status="clarify",
-            which_agent="report",
-            trace_id=trace.trace_id,
-            message="要分析什么商品？请先提供商品名，或先完成一次比价。",
-        )
-    elif action == "report":
-        report_text = report_agent(latest, user_id=user_id, trace=trace)
-        response = _response(
-            status="ok",
-            which_agent="report",
-            trace_id=trace.trace_id,
-            data=latest,
-            data_text=(latest or {}).get("dataText", ""),
-            report_text=report_text,
-        )
-    elif action == "price_history":
-        result = query_price_changes(user_id, message, trace=trace)
-        if result.get("data"):
-            write_blackboard(user_id, session_key, result["data"])
-        response = _response(
-            status=result["status"],
-            which_agent="query",
-            trace_id=trace.trace_id,
-            data=result.get("data"),
-            data_text=(result.get("data") or {}).get("dataText", ""),
-            message=result.get("message", ""),
-        )
-    elif action == "history_memory":
-        result = query_memory(user_id, message, trace=trace)
-        if result.get("data"):
-            write_blackboard(user_id, session_key, result["data"])
-        response = _response(
-            status=result["status"],
-            which_agent="query",
-            trace_id=trace.trace_id,
-            data=result.get("data"),
-            data_text=(result.get("data") or {}).get("dataText", ""),
-            message=result.get("message", ""),
-        )
-    elif action in {"query", "query_with_report"}:
-        result = query_agent(user_id, message, trace=trace)
-        if result["status"] == "clarify":
-            response = _response(
-                status="clarify",
-                which_agent="query",
-                trace_id=trace.trace_id,
-                message=result["message"],
-            )
-        else:
-            data = result.get("data")
-            if data:
-                write_blackboard(user_id, session_key, data)
-            report_text = ""
-            if action == "query_with_report" and data:
-                report_text = report_agent(data, user_id=user_id, trace=trace)
-            response = _response(
-                status=result["status"],
-                which_agent="query+report" if report_text else "query",
-                trace_id=trace.trace_id,
-                data=data,
-                data_text=(data or {}).get("dataText", ""),
-                report_text=report_text,
-                message=result.get("message", ""),
-            )
-    else:
-        keyword = decision.get("keyword") or _extract_keyword(message)
-        if not keyword:
-            response = _response(
-                status="clarify",
-                which_agent="compare",
-                trace_id=trace.trace_id,
-                message="要比较什么商品？请告诉我商品名称。",
-            )
-        else:
-            data = await compare_agent(
-                user_id,
-                keyword,
-                top_k=10,
-                filters=decision.get("filters") or {},
-                trace=trace,
-            )
-            write_blackboard(user_id, session_key, data)
-            report_text = ""
-            if action == "compare_with_report":
-                report_text = report_agent(data, user_id=user_id, trace=trace)
-            response = _response(
-                status="ok",
-                which_agent="compare+report" if report_text else "compare",
-                trace_id=trace.trace_id,
-                data=data,
-                data_text=data.get("dataText", ""),
-                report_text=report_text,
-            )
-    trace.add("http.response", "HTTP 响应完成", duration_ms=int((time.perf_counter() - started) * 1000))
-    return response
+    state = await price_agent_graph.ainvoke(
+        {
+            "user_id": user_id,
+            "session_key": session_key,
+            "message": message,
+            "history": history or [],
+            "model_config": model_config or {},
+            "trace_id": trace_id,
+            "main_iteration": 0,
+            "execution_history": [],
+        },
+        config={"recursion_limit": 40},
+    )
+    return state.get("response") or _response(
+        status="error",
+        which_agent="orchestrator",
+        trace_id=trace_id,
+        message="比价多 Agent 没有返回有效结果。",
+    )
 
 
 async def direct_compare(
@@ -1651,6 +3985,15 @@ async def direct_compare(
     trace.add("http.request", "直接调用比价 Agent")
     data = await compare_agent(user_id, keyword, top_k=top_k, trace=trace)
     write_blackboard(user_id, "direct", data)
+    trace.add(
+        "compare_agent.run",
+        f"比价 Agent 直接返回 {len(data.get('rows') or [])} 条",
+        detail={
+            "keyword": keyword,
+            "rowCount": len(data.get("rows") or []),
+            "errors": data.get("errors") or [],
+        },
+    )
     return _response(
         status="ok",
         which_agent="compare",
@@ -1660,13 +4003,38 @@ async def direct_compare(
     )
 
 
-def direct_query(user_id: str, text: str) -> dict:
+async def direct_query(
+    user_id: str,
+    text: str,
+    *,
+    model_config: dict[str, Any] | None = None,
+) -> dict:
     ensure_demo_catalog(user_id)
     trace = PriceTrace(user_id)
     trace.add("http.request", "直接调用查库 Agent")
-    result = query_agent(user_id, text, trace=trace)
+    result = await query_agent(
+        user_id,
+        text,
+        trace=trace,
+        model_config=model_config,
+    )
     if result.get("data"):
         write_blackboard(user_id, "direct", result["data"])
+    trace.add(
+        "query_agent.run",
+        (
+            f"查库 Agent 直接统计到 {result['data'].get('count')} 条商品数据"
+            if (result.get("data") or {}).get("rowType") == "count"
+            else f"查库 Agent 直接返回 {len((result.get('data') or {}).get('rows') or [])} 条"
+        ),
+        detail={
+            "status": result["status"],
+            "rowCount": len((result.get("data") or {}).get("rows") or []),
+            "queryMode": (result.get("data") or {}).get("queryMode", "list"),
+            "count": (result.get("data") or {}).get("count"),
+            "sql": (result.get("data") or {}).get("sql"),
+        },
+    )
     return _response(
         status=result["status"],
         which_agent="query",
@@ -1677,11 +4045,29 @@ def direct_query(user_id: str, text: str) -> dict:
     )
 
 
-def direct_report(user_id: str, session_key: str = "direct") -> dict:
+async def direct_report(
+    user_id: str,
+    session_key: str = "direct",
+    *,
+    model_config: dict[str, Any] | None = None,
+) -> dict:
     trace = PriceTrace(user_id)
     trace.add("http.request", "直接调用报告 Agent")
     latest = read_blackboard(user_id, session_key)
-    report_text = report_agent(latest, user_id=user_id, trace=trace)
+    report_text = await report_agent(
+        latest,
+        user_id=user_id,
+        trace=trace,
+        model_config=model_config,
+    )
+    trace.add(
+        "report_agent.run",
+        "报告 Agent 直接生成报告",
+        detail={
+            "report": report_text,
+            "rowCount": len(_all_rows(latest)) if latest else 0,
+        },
+    )
     return _response(
         status="ok" if latest else "clarify",
         which_agent="report",
@@ -1705,7 +4091,7 @@ def get_trace(user_id: str, trace_id: str) -> dict | None:
         ).fetchall()
     if not rows:
         return None
-    return {
+    result = {
         "traceId": trace_id,
         "events": [
             {
@@ -1720,6 +4106,7 @@ def get_trace(user_id: str, trace_id: str) -> dict | None:
             for row in rows
         ],
     }
+    return sanitize_trace_value(result)
 
 
 def list_recent_traces(user_id: str, limit: int = 30) -> list[dict]:
@@ -1779,6 +4166,7 @@ def get_audit_task(user_id: str, task_id: int) -> dict | None:
 def _audit_task_dict(row) -> dict:
     return {
         "id": row["id"],
+        "traceId": row["trace_id"] if "trace_id" in row.keys() else "",
         "action": row["action"],
         "platform": row["platform"],
         "rawText": row["raw_text"],
@@ -1803,6 +4191,8 @@ def review_audit_task(
 ) -> dict | None:
     if decision not in {"approved", "rejected"}:
         raise ValueError("审批决定不合法")
+    trace_id = ""
+    trace_events: list[tuple[str, str, dict[str, Any], str]] = []
     with transaction() as connection:
         row = connection.execute(
             """
@@ -1815,6 +4205,7 @@ def review_audit_task(
             return None
         if row["status"] != "pending":
             raise ValueError("工单已经处理")
+        trace_id = str(row["trace_id"] or _trace_id())
         now = _now_iso()
         if decision == "rejected":
             connection.execute(
@@ -1834,7 +4225,7 @@ def review_audit_task(
                 """,
                 (
                     user_id,
-                    "update",
+                    row["action"],
                     row["raw_text"],
                     row["preview_sql"],
                     json.dumps({"taskId": task_id, "reason": reason}, ensure_ascii=False),
@@ -1845,81 +4236,315 @@ def review_audit_task(
                 "SELECT * FROM goods_audit_task WHERE id = ?",
                 (task_id,),
             ).fetchone()
-            return _audit_task_dict(updated)
+            result = _audit_task_dict(updated)
+            trace_events.append(
+                (
+                    "human_approval.rejected",
+                    f"人工拒绝工单 #{task_id}",
+                    {"taskId": task_id, "action": row["action"], "reason": reason},
+                    "warn",
+                )
+            )
+        else:
+            task_platform = str(row["platform"])
+            raw_operation = json.loads(row["op_json"] or "{}")
+            legacy_update = (
+                raw_operation.get("action") == "update"
+                and "newPrice" in raw_operation
+                and "rawText" in raw_operation
+                and "oldPrice" in raw_operation
+            )
+            try:
+                if legacy_update:
+                    operation = _GOODS_OPERATION_ADAPTER.validate_python(
+                        {
+                            "action": "update",
+                            "platform": task_platform,
+                            "recordId": raw_operation["recordId"],
+                            "newPrice": raw_operation["newPrice"],
+                            "rawText": raw_operation["rawText"],
+                        }
+                    )
+                else:
+                    operation = _GOODS_OPERATION_ADAPTER.validate_python(
+                        raw_operation
+                    )
+            except ValidationError as exc:
+                raise ValueError("工单操作未通过 Pydantic 校验") from exc
+            if (
+                operation.platform is not None
+                and task_platform not in {"all", operation.platform}
+            ):
+                raise ValueError("工单平台不一致")
 
-        platform = str(row["platform"])
-        table = _platform_catalog_table(platform)
-        params = json.loads(row["params_json"])
-        if row["preview_sql"] != (
-            f"UPDATE {table} SET price = ?, updated_at = ? "
-            "WHERE id = ? AND user_id = ?"
-        ):
-            raise ValueError("预生成 SQL 未通过白名单校验")
-        if str(params[-1]) != str(user_id):
-            raise ValueError("工单账号参数不匹配")
-        record_id = int(params[2])
-        new_price = round(float(params[0]), 2)
-        target = connection.execute(
-            f"SELECT id, name, price, url FROM {table} WHERE id = ? AND user_id = ?",
-            (record_id, user_id),
-        ).fetchone()
-        if not target:
-            raise ValueError("目标商品不存在")
-        old_price = round(float(target["price"]), 2)
-        if abs(old_price - new_price) >= 0.005:
+            if isinstance(operation, UpdateGoodsOperation):
+                assignments, value_params = _update_assignments(operation, now)
+                if operation.recordId is not None:
+                    if not operation.platform:
+                        raise ValueError("按记录 ID 修改时必须指定平台")
+                    table = _platform_catalog_table(operation.platform)
+                    expected_sql = (
+                        f"UPDATE {table} SET {', '.join(assignments)} "
+                        "WHERE id = ? AND user_id = ?"
+                    )
+                    if row["preview_sql"] != expected_sql:
+                        raise ValueError("预生成 SQL 未通过白名单校验")
+                    target = connection.execute(
+                        f"SELECT id, name, price, url FROM {table} "
+                        "WHERE id = ? AND user_id = ?",
+                        (operation.recordId, user_id),
+                    ).fetchone()
+                    if not target:
+                        raise ValueError("目标商品不存在")
+                    if operation.newPrice is not None:
+                        old_price = round(float(target["price"]), 2)
+                        new_price = round(operation.newPrice, 2)
+                        if abs(old_price - new_price) >= 0.005:
+                            connection.execute(
+                                """
+                                INSERT INTO goods_price_history (
+                                    user_id, platform, url, name,
+                                    old_price, new_price, fetched_at
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                """,
+                                (
+                                    user_id,
+                                    operation.platform,
+                                    target["url"],
+                                    target["name"],
+                                    old_price,
+                                    new_price,
+                                    now,
+                                ),
+                            )
+                    cursor = connection.execute(
+                        expected_sql,
+                        [*value_params, operation.recordId, user_id],
+                    )
+                    affected_rows = cursor.rowcount
+                else:
+                    target_platforms = (
+                        [operation.platform]
+                        if operation.platform
+                        else list(PLATFORMS)
+                    )
+                    statements: list[dict[str, Any]] = []
+                    for target_platform in target_platforms:
+                        target_table = _platform_catalog_table(target_platform)
+                        where_sql, target_params = _bulk_update_where(
+                            operation,
+                            user_id,
+                        )
+                        expected_sql = (
+                            f"UPDATE {target_table} SET {', '.join(assignments)} "
+                            f"WHERE {where_sql}"
+                        )
+                        targets = connection.execute(
+                            f"SELECT id, name, price, url FROM {target_table} "
+                            f"WHERE {where_sql}",
+                            target_params,
+                        ).fetchall()
+                        statements.append(
+                            {
+                                "platform": target_platform,
+                                "sql": expected_sql,
+                                "targetParams": target_params,
+                                "targets": targets,
+                            }
+                        )
+                    if row["preview_sql"] != "\n".join(
+                        item["sql"] for item in statements
+                    ):
+                        raise ValueError("批量预生成 SQL 未通过白名单校验")
+                    affected_rows = 0
+                    for statement in statements:
+                        if operation.newPrice is not None:
+                            new_price = round(operation.newPrice, 2)
+                            for target in statement["targets"]:
+                                old_price = round(float(target["price"]), 2)
+                                if abs(old_price - new_price) >= 0.005:
+                                    connection.execute(
+                                        """
+                                        INSERT INTO goods_price_history (
+                                            user_id, platform, url, name,
+                                            old_price, new_price, fetched_at
+                                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                                        """,
+                                        (
+                                            user_id,
+                                            statement["platform"],
+                                            target["url"],
+                                            target["name"],
+                                            old_price,
+                                            new_price,
+                                            now,
+                                        ),
+                                    )
+                        cursor = connection.execute(
+                            statement["sql"],
+                            [*value_params, *statement["targetParams"]],
+                        )
+                        affected_rows += cursor.rowcount
+                detail = {
+                    "taskId": task_id,
+                    "action": "update",
+                    "rowCount": affected_rows,
+                    "fields": [
+                        key
+                        for key in (
+                            "newName",
+                            "newPrice",
+                            "newShopName",
+                            "newSales",
+                            "newScore",
+                            "newUrl",
+                            "newKeyword",
+                        )
+                        if getattr(operation, key) is not None
+                    ],
+                }
+            elif isinstance(operation, DeleteGoodsOperation):
+                if operation.recordId is not None:
+                    if not operation.platform:
+                        raise ValueError("按记录 ID 删除时必须指定平台")
+                    table = _platform_catalog_table(operation.platform)
+                    expected_sql = (
+                        f"DELETE FROM {table} WHERE id = ? AND user_id = ?"
+                    )
+                    if row["preview_sql"] != expected_sql:
+                        raise ValueError("预生成 SQL 未通过白名单校验")
+                    cursor = connection.execute(
+                        expected_sql,
+                        (operation.recordId, user_id),
+                    )
+                    if cursor.rowcount == 0:
+                        raise ValueError("目标商品不存在")
+                    affected_rows = cursor.rowcount
+                else:
+                    target_platforms = (
+                        [operation.platform]
+                        if operation.platform
+                        else list(PLATFORMS)
+                    )
+                    statements = []
+                    for target_platform in target_platforms:
+                        target_table = _platform_catalog_table(target_platform)
+                        where_sql, target_params = _bulk_delete_where(
+                            operation,
+                            user_id,
+                        )
+                        statements.append(
+                            {
+                                "sql": (
+                                    f"DELETE FROM {target_table} "
+                                    f"WHERE {where_sql}"
+                                ),
+                                "targetParams": target_params,
+                            }
+                        )
+                    if row["preview_sql"] != "\n".join(
+                        item["sql"] for item in statements
+                    ):
+                        raise ValueError("批量预生成 SQL 未通过白名单校验")
+                    affected_rows = 0
+                    for statement in statements:
+                        cursor = connection.execute(
+                            statement["sql"],
+                            statement["targetParams"],
+                        )
+                        affected_rows += cursor.rowcount
+                    if affected_rows == 0:
+                        raise ValueError("没有找到符合条件的商品记录")
+                detail = {
+                    "taskId": task_id,
+                    "action": "delete",
+                    "rowCount": affected_rows,
+                }
+            else:
+                table = _platform_catalog_table(operation.platform)
+                expected_sql = (
+                    f"INSERT INTO {table} ("
+                    "user_id, name, price, shop_name, sales, score, url, keyword, "
+                    "fetched_at, updated_at"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+                )
+                if row["preview_sql"] != expected_sql:
+                    raise ValueError("预生成 SQL 未通过白名单校验")
+                duplicate = connection.execute(
+                    f"SELECT id FROM {table} WHERE user_id = ? AND url = ?",
+                    (user_id, operation.url),
+                ).fetchone()
+                if duplicate:
+                    raise ValueError("商品链接已存在，不能重复新增")
+                cursor = connection.execute(
+                    expected_sql,
+                    (
+                        user_id,
+                        operation.name,
+                        operation.price,
+                        operation.shopName,
+                        operation.sales,
+                        operation.score,
+                        operation.url,
+                        "手工新增",
+                        now,
+                        now,
+                    ),
+                )
+                detail = {
+                    "taskId": task_id,
+                    "action": "insert",
+                    "rowCount": cursor.rowcount,
+                    "recordId": cursor.lastrowid,
+                }
+                affected_rows = cursor.rowcount
+
             connection.execute(
                 """
-                INSERT INTO goods_price_history (
-                    user_id, platform, url, name,
-                    old_price, new_price, fetched_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                UPDATE goods_audit_task
+                SET status = 'approved', auditor_id = ?, result_rows = ?,
+                    decided_at = ?
+                WHERE id = ?
+                """,
+                (user_id, affected_rows, now, task_id),
+            )
+            connection.execute(
+                """
+                INSERT INTO op_log (
+                    user_id, action, raw_text, sql_text, status, detail, created_at
+                ) VALUES (?, ?, ?, ?, 'ok', ?, ?)
                 """,
                 (
                     user_id,
-                    platform,
-                    target["url"],
-                    target["name"],
-                    old_price,
-                    new_price,
+                    operation.action,
+                    row["raw_text"],
+                    row["preview_sql"],
+                    json.dumps(detail, ensure_ascii=False),
                     now,
                 ),
             )
-        cursor = connection.execute(
-            f"""
-            UPDATE {table}
-            SET price = ?, updated_at = ?
-            WHERE id = ? AND user_id = ?
-            """,
-            (new_price, now, record_id, user_id),
-        )
-        connection.execute(
-            """
-            UPDATE goods_audit_task
-            SET status = 'approved', auditor_id = ?, result_rows = ?,
-                decided_at = ?
-            WHERE id = ?
-            """,
-            (user_id, cursor.rowcount, now, task_id),
-        )
-        connection.execute(
-            """
-            INSERT INTO op_log (
-                user_id, action, raw_text, sql_text, status, detail, created_at
-            ) VALUES (?, 'update', ?, ?, 'ok', ?, ?)
-            """,
-            (
-                user_id,
-                row["raw_text"],
-                row["preview_sql"],
-                json.dumps(
-                    {"taskId": task_id, "rowCount": cursor.rowcount, "newPrice": new_price},
-                    ensure_ascii=False,
-                ),
-                now,
-            ),
-        )
-        updated = connection.execute(
-            "SELECT * FROM goods_audit_task WHERE id = ?",
-            (task_id,),
-        ).fetchone()
-        return _audit_task_dict(updated)
+            updated = connection.execute(
+                "SELECT * FROM goods_audit_task WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            result = _audit_task_dict(updated)
+            trace_events.extend(
+                [
+                    (
+                        "human_approval.approved",
+                        f"人工确认通过工单 #{task_id}",
+                        {"taskId": task_id, "action": operation.action},
+                        "info",
+                    ),
+                    (
+                        "human_approval.executed",
+                        f"人工确认后执行 {operation.action}",
+                        detail,
+                        "info",
+                    ),
+                ]
+            )
+    trace = PriceTrace(user_id, trace_id)
+    for stage, message, detail, level in trace_events:
+        trace.add(stage, message, detail=detail, level=level)
+    return result

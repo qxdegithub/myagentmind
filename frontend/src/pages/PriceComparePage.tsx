@@ -1,12 +1,22 @@
-import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
+import {
+  FormEvent,
+  KeyboardEvent,
+  MouseEvent,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
+import { Link } from 'react-router-dom'
 import {
   ArrowLeftRight,
   CheckCircle2,
   FileText,
   History,
+  MessageSquarePlus,
   RefreshCw,
   Send,
   ShieldAlert,
+  Trash2,
 } from 'lucide-react'
 import Markdown from '@/components/Markdown'
 import { useApp } from '@/context/AppContext'
@@ -45,6 +55,10 @@ interface PriceData {
   isDemo: boolean
   dataText?: string
   rowType?: string
+  queryMode?: 'list' | 'count'
+  answerText?: string
+  count?: number
+  expectedCount?: number
   sql?: string
 }
 
@@ -79,6 +93,23 @@ interface PriceMessage {
   content: string
   error?: string
   response?: PriceResponse
+}
+
+interface PriceSessionSummary {
+  id: string
+  title: string
+  preview: string
+  messageCount: number
+  createdAt: string
+  updatedAt: string
+}
+
+interface StoredPriceMessage {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  response: PriceResponse | Record<string, never>
+  createdAt: string
 }
 
 interface TraceSummary {
@@ -132,13 +163,15 @@ const agentLabels: Record<string, string> = {
   'compare+report': '比价 → 报告',
   'query+report': '查库 → 报告',
   audit: '维护工单',
+  chat: '聊天 Agent',
+  human_approval: '人工确认（HITL）',
 }
 
 function isPriceData(data: PriceData | AuditTask | null): data is PriceData {
   return Boolean(data && 'rows' in data && 'facts' in data)
 }
 
-function renderTable(rows: PriceRow[]) {
+function renderTable(rows: PriceRow[], showPlatform = true) {
   if (!rows.length) {
     return <p className="price-empty-line">没有符合条件的数据。</p>
   }
@@ -180,29 +213,45 @@ function renderTable(rows: PriceRow[]) {
   return (
     <div className="price-table-wrap">
       <table className="price-table">
+        <colgroup>
+          {showPlatform && <col style={{ width: '9%' }} />}
+          <col style={{ width: showPlatform ? '27%' : '32%' }} />
+          <col style={{ width: '12%' }} />
+          <col style={{ width: showPlatform ? '17%' : '19%' }} />
+          <col style={{ width: '11%' }} />
+          <col style={{ width: '9%' }} />
+          <col style={{ width: showPlatform ? '15%' : '17%' }} />
+        </colgroup>
         <thead>
           <tr>
-            <th>平台</th>
+            {showPlatform && <th>平台</th>}
             <th>商品名</th>
             <th>价格</th>
             <th>店铺</th>
             <th>销量</th>
             <th>评分</th>
             <th>综合分</th>
-            <th>抓取时间</th>
           </tr>
         </thead>
         <tbody>
           {rows.map((row, index) => (
             <tr key={`${row.platform}-${row.id}-${index}`}>
-              <td>{row.platformLabel}</td>
-              <td>{row.name}</td>
-              <td>¥{row.price}</td>
-              <td>{row.shopName}</td>
-              <td>{row.sales}</td>
-              <td>{row.score}</td>
-              <td>{row.compositeScore ?? '—'}</td>
-              <td>{formatTime(row.fetchedAt)}</td>
+              {showPlatform && <td>{row.platformLabel}</td>}
+              <td className="price-product-cell">
+                <strong>{row.name}</strong>
+                <small>{formatTime(row.fetchedAt)}</small>
+              </td>
+              <td className="numeric">¥{Number(row.price).toFixed(2)}</td>
+              <td className="price-shop-cell" title={row.shopName}>
+                {row.shopName}
+              </td>
+              <td className="numeric">{Number(row.sales).toLocaleString()}</td>
+              <td className="numeric">{Number(row.score).toFixed(2)}</td>
+              <td className="numeric">
+                {row.compositeScore != null
+                  ? Number(row.compositeScore).toFixed(3)
+                  : '—'}
+              </td>
             </tr>
           ))}
         </tbody>
@@ -213,20 +262,21 @@ function renderTable(rows: PriceRow[]) {
 
 export default function PriceComparePage() {
   const { toast } = useApp()
-  const [sessionId] = useState(() => uid('price'))
+  const [sessionId, setSessionId] = useState(() => uid('price'))
   const [messages, setMessages] = useState<PriceMessage[]>([])
   const [input, setInput] = useState('')
   const [sending, setSending] = useState(false)
+  const [sessions, setSessions] = useState<PriceSessionSummary[]>([])
+  const [loadingHistory, setLoadingHistory] = useState(false)
   const [tasks, setTasks] = useState<AuditTask[]>([])
   const [recentTraces, setRecentTraces] = useState<TraceSummary[]>([])
-  const [traceInput, setTraceInput] = useState('')
   const [currentTraceId, setCurrentTraceId] = useState('')
   const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([])
-  const [loadingTrace, setLoadingTrace] = useState(false)
   const [reviewingId, setReviewingId] = useState<number | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
+    void initializeHistory()
     void refreshSidePanels()
   }, [])
 
@@ -247,32 +297,134 @@ export default function PriceComparePage() {
     }
   }
 
+  async function refreshSessions() {
+    const data = await api.get<{ sessions: PriceSessionSummary[] }>(
+      '/api/price-compare/sessions',
+    )
+    setSessions(data.sessions)
+    return data.sessions
+  }
+
+  async function openSession(targetSessionId: string) {
+    if (sending) return
+    setLoadingHistory(true)
+    try {
+      const data = await api.get<{
+        session: { id: string; title: string }
+        messages: StoredPriceMessage[]
+      }>(
+        `/api/price-compare/sessions/${encodeURIComponent(targetSessionId)}`,
+      )
+      const restored: PriceMessage[] = data.messages.map((message) => {
+        const hasResponse =
+          message.role === 'assistant' &&
+          message.response &&
+          Object.keys(message.response).length > 0
+        const response = hasResponse
+          ? (message.response as PriceResponse)
+          : undefined
+        return {
+          id: message.id,
+          role: message.role,
+          content:
+            message.role === 'assistant' && response
+              ? response.message || response.data_text || message.content
+              : message.content,
+          response,
+        }
+      })
+      setSessionId(data.session.id)
+      setMessages(restored)
+      setInput('')
+      const lastTraceId = [...restored]
+        .reverse()
+        .find((message) => message.response?.trace_id)?.response?.trace_id
+      if (lastTraceId) {
+        void loadTrace(lastTraceId)
+      } else {
+        setCurrentTraceId('')
+        setTraceEvents([])
+      }
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      setLoadingHistory(false)
+    }
+  }
+
+  async function initializeHistory() {
+    try {
+      const items = await refreshSessions()
+      if (items[0]) await openSession(items[0].id)
+    } catch (error) {
+      toast.error((error as Error).message)
+    }
+  }
+
+  function newConversation() {
+    if (sending) return
+    setSessionId(uid('price'))
+    setMessages([])
+    setInput('')
+    setCurrentTraceId('')
+    setTraceEvents([])
+  }
+
+  async function removeSession(
+    event: MouseEvent<HTMLButtonElement>,
+    targetSessionId: string,
+  ) {
+    event.stopPropagation()
+    if (sending || !window.confirm('确定删除这条比价历史对话吗？')) return
+    try {
+      await api.delete(
+        `/api/price-compare/sessions/${encodeURIComponent(targetSessionId)}`,
+      )
+      const remaining = sessions.filter((item) => item.id !== targetSessionId)
+      setSessions(remaining)
+      if (targetSessionId === sessionId) {
+        if (remaining[0]) await openSession(remaining[0].id)
+        else newConversation()
+      }
+      toast.success('比价历史对话已删除')
+    } catch (error) {
+      toast.error((error as Error).message)
+    }
+  }
+
   async function loadTrace(traceId: string) {
     const value = traceId.trim()
     if (!value) return
-    setLoadingTrace(true)
     try {
       const data = await api.get<{ traceId: string; events: TraceEvent[] }>(
         `/api/price-compare/trace/${encodeURIComponent(value)}`,
       )
       setCurrentTraceId(data.traceId)
       setTraceEvents(data.events)
-      setTraceInput(data.traceId)
     } catch (error) {
       setTraceEvents([])
       toast.error((error as Error).message)
-    } finally {
-      setLoadingTrace(false)
     }
   }
 
   async function sendMessage(text = input) {
     const value = text.trim()
     if (!value || sending) return
+    const userMessageId = uid('price-user')
+    const assistantMessageId = uid('price-ai')
+    const history = messages.slice(-12).map((message) => ({
+      role: message.role,
+      content:
+        message.role === 'assistant' && message.response
+          ? message.response.report_text ||
+            message.response.data_text ||
+            message.response.message
+          : message.content,
+    }))
     setMessages((items) => [
       ...items,
-      { id: uid('price-user'), role: 'user', content: value },
-      { id: uid('price-ai'), role: 'assistant', content: '' },
+      { id: userMessageId, role: 'user', content: value },
+      { id: assistantMessageId, role: 'assistant', content: '' },
     ])
     setInput('')
     setSending(true)
@@ -280,6 +432,9 @@ export default function PriceComparePage() {
       const data = await api.post<PriceResponse>('/api/price-compare/chat', {
         message: value,
         session_id: sessionId,
+        history,
+        userMessageId,
+        assistantMessageId,
       })
       setMessages((items) => {
         const last = items.at(-1)
@@ -291,6 +446,7 @@ export default function PriceComparePage() {
       })
       setSending(false)
       void refreshSidePanels()
+      void refreshSessions()
       if (data.trace_id) void loadTrace(data.trace_id)
     } catch (error) {
       const message = (error as Error).message
@@ -309,6 +465,12 @@ export default function PriceComparePage() {
   }
 
   async function reviewTask(taskId: number, decision: 'approved' | 'rejected') {
+    if (
+      decision === 'approved' &&
+      !window.confirm('确认执行人工审核后的数据变更吗？该操作会修改当前账号数据。')
+    ) {
+      return
+    }
     setReviewingId(taskId)
     try {
       await api.post(`/api/price-compare/audit-tasks/${taskId}/review`, {
@@ -341,19 +503,76 @@ export default function PriceComparePage() {
 
   return (
     <div className="price-page">
-      <section className="price-main">
-        <div className="price-heading">
+      <aside className="price-history">
+        <div className="price-history-heading">
           <div>
-            <span><ArrowLeftRight size={15} /> MULTI-AGENT COMPARE</span>
-            <h2>比价多 Agent</h2>
-            <p>规则路由 · 比价 / 查库 / 报告协作 · 数据黑板 · 人工审核</p>
+            <span><History size={13} /> HISTORY</span>
+            <strong>历史对话</strong>
           </div>
-          <span className="price-demo-badge">演示数据源</span>
+          <div className="price-history-actions">
+            <small>{sessions.length}</small>
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={sending}
+              onClick={newConversation}
+              aria-label="新对话"
+              title="新对话"
+            >
+              <MessageSquarePlus size={14} />
+            </button>
+          </div>
         </div>
+        <div className="price-history-list">
+          {loadingHistory && (
+            <div className="price-history-empty">
+              <span className="spinner" />
+              正在加载历史对话
+            </div>
+          )}
+          {!loadingHistory &&
+            sessions.map((item) => (
+              <article
+                key={item.id}
+                className={item.id === sessionId ? 'active' : ''}
+              >
+                <button
+                  type="button"
+                  className="price-history-open"
+                  disabled={sending}
+                  onClick={() => void openSession(item.id)}
+                >
+                  <strong>{item.title}</strong>
+                  <small>
+                    {item.messageCount} 条 · {formatTime(item.updatedAt)}
+                  </small>
+                  <span>{item.preview}</span>
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn price-history-delete"
+                  disabled={sending}
+                  onClick={(event) => void removeSession(event, item.id)}
+                  aria-label={`删除历史对话 ${item.title}`}
+                >
+                  <Trash2 size={13} />
+                </button>
+              </article>
+            ))}
+          {!loadingHistory && !sessions.length && (
+            <div className="price-history-empty">
+              <History size={20} />
+              <p>还没有历史对话，发送消息后会自动保存。</p>
+            </div>
+          )}
+        </div>
+      </aside>
 
+      <section className="price-main">
         <div className="price-messages">
           {!messages.length && (
             <div className="price-welcome">
+              <span className="price-demo-badge price-welcome-badge">演示数据源</span>
               <div className="price-welcome-icon"><ArrowLeftRight size={27} /></div>
               <h2>让三个 Agent 帮你查价、分析</h2>
               <p>
@@ -401,7 +620,13 @@ export default function PriceComparePage() {
                     <span className={`price-status ${message.response.status}`}>
                       {message.response.status}
                     </span>
-                    <code>{message.response.trace_id}</code>
+                    <Link
+                      className="price-trace-code-link"
+                      to={`/traces?traceId=${encodeURIComponent(message.response.trace_id)}`}
+                      title="打开完整 Trace"
+                    >
+                      {message.response.trace_id}
+                    </Link>
                   </div>
 
                   {message.response.message && (
@@ -422,7 +647,14 @@ export default function PriceComparePage() {
                           <span>{message.response.data.elapsed}ms</span>
                         </div>
                       </div>
-                      {Object.keys(message.response.data.groups || {}).length ? (
+                      {message.response.data.rowType === 'count' ? (
+                        <div className="price-count-result">
+                          <strong>
+                            {message.response.data.answerText ||
+                              `当前共有 ${message.response.data.count ?? 0} 条商品数据`}
+                          </strong>
+                        </div>
+                      ) : Object.keys(message.response.data.groups || {}).length ? (
                         <div className="price-platform-groups">
                           {Object.entries(message.response.data.groups).map(
                             ([platform, rows]) => (
@@ -431,7 +663,7 @@ export default function PriceComparePage() {
                                   {rows[0]?.platformLabel || platform} ·{' '}
                                   {rows.length} 条
                                 </h4>
-                                {renderTable(rows)}
+                                {renderTable(rows, false)}
                               </section>
                             ),
                           )}
@@ -457,7 +689,7 @@ export default function PriceComparePage() {
                         <div>
                           <ShieldAlert size={15} />
                           <strong>
-                            待审工单 #{(message.response.data as AuditTask).id}
+                            待人工确认工单 #{(message.response.data as AuditTask).id}
                           </strong>
                         </div>
                         <p>{(message.response.data as AuditTask).rawText}</p>
@@ -477,13 +709,12 @@ export default function PriceComparePage() {
                   )}
 
                   {message.response.trace_id && (
-                    <button
-                      type="button"
+                    <Link
                       className="price-trace-link"
-                      onClick={() => void loadTrace(message.response!.trace_id)}
+                      to={`/traces?traceId=${encodeURIComponent(message.response.trace_id)}`}
                     >
-                      查看本次执行链路
-                    </button>
+                      在 Trace 查询页查看完整执行链路
+                    </Link>
                   )}
                 </div>
               )}
@@ -513,8 +744,8 @@ export default function PriceComparePage() {
         <section className="price-side-card">
           <div className="price-side-heading">
             <div>
-              <span><ShieldAlert size={14} /> AUDIT</span>
-              <strong>待审工单</strong>
+              <span><ShieldAlert size={14} /> HUMAN IN THE LOOP</span>
+              <strong>人工确认</strong>
             </div>
             <small>{tasks.filter((task) => task.status === 'pending').length}</small>
           </div>
@@ -534,7 +765,7 @@ export default function PriceComparePage() {
                       disabled={reviewingId === task.id}
                       onClick={() => void reviewTask(task.id, 'approved')}
                     >
-                      <CheckCircle2 size={12} /> 通过
+                      <CheckCircle2 size={12} /> 确认执行
                     </button>
                     <button
                       type="button"
@@ -558,7 +789,7 @@ export default function PriceComparePage() {
           <div className="price-side-heading">
             <div>
               <span><History size={14} /> TRACE</span>
-              <strong>执行链路</strong>
+              <strong>执行与证据</strong>
             </div>
             <button
               type="button"
@@ -569,41 +800,34 @@ export default function PriceComparePage() {
               <RefreshCw size={14} />
             </button>
           </div>
-          <form
-            className="price-trace-search"
-            onSubmit={(event) => {
-              event.preventDefault()
-              void loadTrace(traceInput)
-            }}
-          >
-            <input
-              value={traceInput}
-              onChange={(event) => setTraceInput(event.target.value)}
-              placeholder="输入 price-* Trace ID"
-            />
-            <button className="btn ghost small" disabled={loadingTrace}>
-              查询
-            </button>
-          </form>
-
           {currentTraceId && traceEvents.length > 0 ? (
             <div className="price-trace-events">
               <div className="price-trace-id-row">
                 <code>{currentTraceId}</code>
                 <span>{traceEvents.length} 步</span>
               </div>
+              <Link
+                className="price-full-trace-link"
+                to={`/traces?traceId=${encodeURIComponent(currentTraceId)}`}
+              >
+                打开完整 Trace 查询
+              </Link>
               {traceEvents.map((event, index) => (
-                <details key={event.id} open={index === traceEvents.length - 1}>
-                  <summary>
+                <article
+                  key={event.id}
+                  className={`price-trace-event ${event.level}`}
+                >
+                  <div>
                     <i>{index + 1}</i>
-                    <span>{event.stage}</span>
-                    <small>
-                      {event.durationMs != null ? `${event.durationMs}ms` : ''}
-                    </small>
-                  </summary>
-                  <p>{event.message}</p>
-                  <pre>{JSON.stringify(event.detail, null, 2)}</pre>
-                </details>
+                    <span>
+                      <strong>{event.stage}</strong>
+                      <p>{event.message}</p>
+                    </span>
+                  </div>
+                  <small>
+                    {event.durationMs != null ? `${event.durationMs}ms` : ''}
+                  </small>
+                </article>
               ))}
             </div>
           ) : (

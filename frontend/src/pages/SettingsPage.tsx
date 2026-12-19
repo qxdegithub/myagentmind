@@ -521,7 +521,7 @@ export default function SettingsPage() {
               <div>
                 <span>Embedding 服务</span>
                 <h2>向量化配置</h2>
-                <p>知识助手与 QX 客服共用；可随时切换个人 Embedding 或本地向量，API Key 与聊天模型分开。</p>
+                <p>个人知识库与 QX 客服共用；可随时切换个人 Embedding 或本地向量，API Key 与聊天模型分开。</p>
                 {config && (
                   <span
                     className={`model-mode-badge mode-${
@@ -689,7 +689,7 @@ export default function SettingsPage() {
                   </button>
                 </div>
                 <small>
-                  只用于知识助手和 QX 客服的向量化，不会复用到聊天模型。保存后不会再次返回浏览器。
+                  只用于个人知识库和 QX 客服的向量化，不会复用到聊天模型。保存后不会再次返回浏览器。
                 </small>
               </label>
 
@@ -737,7 +737,7 @@ export default function SettingsPage() {
               <div>
                 <span>Reranker 服务</span>
                 <h2>重排配置</h2>
-                <p>对知识助手与 QX 客服的召回结果重新排序；可随时切回本地规则，API Key 与其他配置分开。</p>
+                <p>对个人知识库与 QX 客服的召回结果重新排序；可随时切回本地规则，API Key 与其他配置分开。</p>
                 {config && (
                   <span
                     className={`model-mode-badge mode-${
@@ -911,7 +911,7 @@ export default function SettingsPage() {
                     </button>
                   </div>
                   <small>
-                    只用于知识助手与 QX 客服的召回重排，不会复用到聊天或 Embedding。保存后不会再次返回浏览器。
+                    只用于个人知识库与 QX 客服的召回重排，不会复用到聊天或 Embedding。保存后不会再次返回浏览器。
                   </small>
                 </label>
 

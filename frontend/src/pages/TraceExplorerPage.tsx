@@ -37,6 +37,13 @@ interface TraceEventItem {
   payload: Record<string, unknown>
 }
 
+function traceTypeLabel(traceType: string): string {
+  if (traceType === 'qx') return 'QX客服'
+  if (traceType === 'price') return '比价助手'
+  if (traceType === 'knowledge') return '个人知识库'
+  return '文件提取'
+}
+
 export default function TraceExplorerPage() {
   const { toast } = useApp()
   const [searchParams, setSearchParams] = useSearchParams()
@@ -108,20 +115,6 @@ export default function TraceExplorerPage() {
   return (
     <div className="trace-page">
       <aside className="trace-list-panel">
-        <div className="trace-list-heading">
-          <div>
-            <span><Activity size={15} /> 全链路 Trace</span>
-            <h2>Trace 查询</h2>
-          </div>
-          <button
-            className="icon-btn"
-            onClick={() => void loadRuns()}
-            aria-label="刷新 Trace 列表"
-          >
-            <RefreshCw size={15} />
-          </button>
-        </div>
-
         <form className="trace-search" onSubmit={submit}>
           <Search size={15} />
           <input
@@ -130,6 +123,14 @@ export default function TraceExplorerPage() {
             placeholder="输入 Trace ID 或会话 ID"
           />
           <button className="btn primary small">查询</button>
+          <button
+            type="button"
+            className="icon-btn"
+            onClick={() => void loadRuns()}
+            aria-label="刷新 Trace 列表"
+          >
+            <RefreshCw size={15} />
+          </button>
         </form>
 
         <div className="trace-run-list">
@@ -144,7 +145,7 @@ export default function TraceExplorerPage() {
                 <span>{run.query || '未记录问题'}</span>
               </div>
               <small>
-                {run.traceType === 'qx' ? 'QX客服' : '文件提取'} · {run.eventCount} 个事件 · {formatTime(run.createdAt)}
+                {traceTypeLabel(run.traceType)} · {run.eventCount} 个事件 · {formatTime(run.createdAt)}
               </small>
               <ChevronRight size={15} />
             </button>
@@ -163,7 +164,7 @@ export default function TraceExplorerPage() {
           <div className="trace-detail-empty">
             <Activity size={34} />
             <h2>选择一轮对话查看执行过程</h2>
-            <p>统一查询 QX 客服与文件提取 Trace；事件包含路由、工具、RAG、Workflow、提示词生成、字段提取和错误摘要。</p>
+            <p>统一查询 QX 客服、个人知识库、比价助手与文件提取 Trace；事件包含路由、Agent 协作、工具、RAG、Workflow、字段提取和错误摘要。</p>
           </div>
         ) : (
           <>
@@ -175,7 +176,7 @@ export default function TraceExplorerPage() {
               <div className="trace-detail-meta">
                 <span><Clock3 size={12} /> {formatTime(trace.createdAt)}</span>
                 <span>{trace.eventCount} 个公开事件</span>
-                <span>{trace.traceType === 'qx' ? 'QX客服' : '文件提取'}</span>
+                <span>{traceTypeLabel(trace.traceType)}</span>
               </div>
             </header>
             <div className="trace-query-card">

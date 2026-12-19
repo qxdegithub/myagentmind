@@ -1,18 +1,30 @@
 from __future__ import annotations
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
-from ..auth import get_current_user
+from ..auth import get_current_user, get_user_model_config
 from ..services import price_compare as service
+from ..services.price_chat_store import (
+    delete_price_session,
+    get_price_session,
+    list_price_sessions,
+    save_price_exchange,
+)
 
 
 router = APIRouter(prefix="/api/price-compare", tags=["price-compare"])
+logger = logging.getLogger("myagentmind.price_compare")
 
 
 class PriceChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=4000)
     session_id: str = Field(default="default", max_length=128)
+    history: list[dict] = Field(default_factory=list, max_length=20)
+    userMessageId: str = Field(default="", max_length=120)
+    assistantMessageId: str = Field(default="", max_length=120)
 
 
 class PriceCompareRequest(BaseModel):
@@ -39,11 +51,51 @@ async def price_chat(
     body: PriceChatRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    return await service.handle_chat(
+    response = await service.handle_chat(
         user["id"],
         body.message.strip(),
         session_key=body.session_id,
+        model_config=get_user_model_config(user["id"]),
+        history=body.history,
     )
+    try:
+        save_price_exchange(
+            user_id=user["id"],
+            session_id=body.session_id,
+            user_message=body.message.strip(),
+            response=response,
+            user_message_id=body.userMessageId,
+            assistant_message_id=body.assistantMessageId,
+        )
+    except Exception:
+        logger.exception("Failed to persist price comparison chat exchange")
+    return response
+
+
+@router.get("/sessions")
+async def price_chat_sessions(user: dict = Depends(get_current_user)) -> dict:
+    return {"sessions": list_price_sessions(user["id"])}
+
+
+@router.get("/sessions/{session_id}")
+async def price_chat_session_detail(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    result = get_price_session(user["id"], session_id)
+    if not result:
+        raise HTTPException(status_code=404, detail="历史会话不存在")
+    return result
+
+
+@router.delete("/sessions/{session_id}")
+async def remove_price_chat_session(
+    session_id: str,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    if not delete_price_session(user["id"], session_id):
+        raise HTTPException(status_code=404, detail="历史会话不存在")
+    return {"success": True}
 
 
 @router.post("/agent/compare")
@@ -63,7 +115,11 @@ async def price_query(
     body: PriceQueryRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    return service.direct_query(user["id"], body.text.strip())
+    return await service.direct_query(
+        user["id"],
+        body.text.strip(),
+        model_config=get_user_model_config(user["id"]),
+    )
 
 
 @router.post("/agent/report")
@@ -71,7 +127,11 @@ async def price_report(
     body: PriceReportRequest,
     user: dict = Depends(get_current_user),
 ) -> dict:
-    return service.direct_report(user["id"], body.session_key)
+    return await service.direct_report(
+        user["id"],
+        body.session_key,
+        model_config=get_user_model_config(user["id"]),
+    )
 
 
 @router.get("/trace/{trace_id}")

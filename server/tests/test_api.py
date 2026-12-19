@@ -5,9 +5,11 @@ import io
 import uuid
 import zipfile
 
+import pytest
 from fastapi.testclient import TestClient
+from pydantic import ValidationError
 
-from app.ai import model_connection
+from app.ai import Completion, model_connection
 from app.auth import (
     get_user_embedding_config,
     get_user_model_config,
@@ -18,9 +20,12 @@ from app.main import app
 from app.routes import auth as auth_routes
 from app.services import embeddings as embedding_service
 from app.services import knowledge_copilot as knowledge_service
+from app.services import price_compare as price_service
 from app.services import qx_bridge as qx_bridge_service
 from app.services import reranker as reranker_service
+from app.services.price_compare import ModelQueryPlan, SQLQuerySpec
 from app.services.qx_chat_store import update_qx_resume
+from app.services.trace_sanitizer import HIDDEN_SYSTEM_PROMPT
 from app.services.model_discovery import extract_model_ids
 from app.services.qx_bridge import _record_qx_usage, _request_body
 
@@ -927,6 +932,60 @@ def test_knowledge_rerank_uses_account_reranker(
     assert called["config"]["apiKey"] == "rerank-key-333333"
 
 
+def test_knowledge_trace_is_unified_and_account_scoped(
+    client: TestClient,
+) -> None:
+    alice = register(client)
+    bob = register(client)
+    alice_headers = auth(alice["token"])
+    created = client.post(
+        "/api/knowledge/documents",
+        headers=alice_headers,
+        json={
+            "title": "个人知识库测试",
+            "content": "## 规定\n个人知识库的每个查询都需要记录 Trace。",
+            "category": "general",
+            "version": "1.0",
+        },
+    )
+    assert created.status_code == 200
+    answer = client.post(
+        "/api/knowledge/query",
+        headers=alice_headers,
+        json={"question": "个人知识库查询需要记录什么？", "history": []},
+    )
+    assert answer.status_code == 200
+    trace_id = answer.json()["traceId"]
+    assert trace_id.startswith("rag_")
+
+    detail = client.get(
+        f"/api/traces/{trace_id}",
+        headers=alice_headers,
+    )
+    assert detail.status_code == 200
+    payload = detail.json()
+    assert payload["trace"]["traceType"] == "knowledge"
+    event_types = {event["event_type"] for event in payload["events"]}
+    assert {
+        "knowledge.rewrite",
+        "knowledge.retrieve",
+        "knowledge.rerank",
+        "knowledge.generate",
+    }.issubset(event_types)
+
+    listed = client.get(
+        f"/api/traces?query={trace_id}",
+        headers=alice_headers,
+    ).json()["traces"]
+    assert listed[0]["traceId"] == trace_id
+    assert listed[0]["traceType"] == "knowledge"
+    assert listed[0]["query"] == "个人知识库查询需要记录什么？"
+    assert client.get(
+        f"/api/traces/{trace_id}",
+        headers=auth(bob["token"]),
+    ).status_code == 404
+
+
 def test_price_compare_agents_and_blackboard_report_without_refetch(
     client: TestClient,
 ) -> None:
@@ -972,9 +1031,34 @@ def test_price_compare_agents_and_blackboard_report_without_refetch(
     )
     assert trace.status_code == 200
     stages = {event["stage"] for event in trace.json()["events"]}
-    assert "report.start" in stages
-    assert "report.done" in stages
+    assert "main_agent.decision" in stages
+    assert "report_agent.run" in stages
     assert not any(stage.startswith(("compare.", "query.", "nl2sql.")) for stage in stages)
+
+    follow_up = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "比较一下那个更划算",
+            "session_id": session_id,
+            "history": [
+                {"role": "user", "content": "我要买袜子，给我份报告"},
+                {"role": "assistant", "content": "袜子三平台比价结果和报告"},
+            ],
+        },
+    )
+    assert follow_up.status_code == 200
+    follow_payload = follow_up.json()
+    assert follow_payload["which_agent"] == "report"
+    assert follow_payload["report_text"]
+    follow_trace = client.get(
+        f"/api/price-compare/trace/{follow_payload['trace_id']}",
+        headers=headers,
+    ).json()
+    follow_stages = [event["stage"] for event in follow_trace["events"]]
+    assert "compare_agent.run" not in follow_stages
+    assert "query_agent.run" not in follow_stages
+    assert "report_agent.run" in follow_stages
 
     other = register(client)
     assert client.get(
@@ -1013,9 +1097,172 @@ def test_price_query_then_report_is_multi_hop_without_new_compare(
         headers=headers,
     ).json()
     stages = {event["stage"] for event in trace["events"]}
-    assert "nl2sql.parse" in stages
-    assert "report.done" in stages
+    assert "query_agent.run" in stages
+    assert "report_agent.run" in stages
     assert not any(stage.startswith("compare.") for stage in stages)
+
+
+def test_price_count_question_uses_count_sql_without_fake_keyword(
+    client: TestClient,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    expected = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "京东有30条数据吗？",
+            "session_id": "price-count-yes",
+        },
+    )
+    assert expected.status_code == 200
+    payload = expected.json()
+    assert payload["status"] == "ok"
+    assert payload["which_agent"] == "query"
+    data = payload["data"]
+    assert data["rowType"] == "count"
+    assert data["queryMode"] == "count"
+    assert data["count"] == 30
+    assert data["expectedCount"] == 30
+    assert "是的" in data["answerText"]
+    assert "30" in data["answerText"]
+    assert data["sql"] == (
+        "SELECT COUNT(*) AS count FROM jd_goods WHERE user_id = ?"
+    )
+    assert "数据" not in data["sql"]
+
+    trace = client.get(
+        f"/api/traces/{payload['trace_id']}",
+        headers=headers,
+    ).json()
+    query_event = next(
+        event
+        for event in trace["events"]
+        if event["event_type"] == "query_agent.run"
+    )
+    assert query_event["payload"]["detail"]["queryMode"] == "count"
+    assert query_event["payload"]["detail"]["count"] == 30
+    assert "统计到 30 条" in query_event["payload"]["message"]
+    event_types = [event["event_type"] for event in trace["events"]]
+    assert event_types == [
+        "http.request",
+        "main_agent.decision",
+        "query_agent.run",
+        "main_agent.decision",
+        "output.response",
+    ]
+
+    open_count = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "当前京东库里有多少商品数据",
+            "session_id": "price-count-open",
+        },
+    ).json()
+    assert open_count["status"] == "ok"
+    assert open_count["data"]["count"] == 30
+    assert open_count["data"]["expectedCount"] is None
+    assert "当前共有 30 条商品数据" in open_count["data"]["answerText"]
+
+
+def test_price_general_question_routes_to_chat_agent(client: TestClient) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    response = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={"message": "你好，你能做什么？", "session_id": "price-chat-agent"},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["status"] == "ok"
+    assert payload["which_agent"] == "chat"
+    assert payload["data"] is None
+    assert "比较" in payload["message"]
+    assert "查询" in payload["message"]
+    assert "报告" in payload["message"]
+    trace = client.get(
+        f"/api/price-compare/trace/{payload['trace_id']}",
+        headers=headers,
+    ).json()
+    event_types = [event["stage"] for event in trace["events"]]
+    assert event_types == [
+        "http.request",
+        "main_agent.decision",
+        "chat_agent.run",
+        "main_agent.decision",
+        "output.response",
+    ]
+
+
+def test_price_chat_history_is_persisted_and_account_scoped(
+    client: TestClient,
+) -> None:
+    alice = register(client)
+    bob = register(client)
+    alice_headers = auth(alice["token"])
+    bob_headers = auth(bob["token"])
+    session_id = f"price_history_{uuid.uuid4().hex[:10]}"
+    user_message_id = "price-user-history-1"
+    assistant_message_id = "price-ai-history-1"
+    response = client.post(
+        "/api/price-compare/chat",
+        headers=alice_headers,
+        json={
+            "message": "当前淘宝有多少商品",
+            "session_id": session_id,
+            "userMessageId": user_message_id,
+            "assistantMessageId": assistant_message_id,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["which_agent"] == "query"
+
+    sessions = client.get(
+        "/api/price-compare/sessions",
+        headers=alice_headers,
+    ).json()["sessions"]
+    assert len(sessions) == 1
+    assert sessions[0]["id"] == session_id
+    assert sessions[0]["title"] == "当前淘宝有多少商品"
+    assert sessions[0]["messageCount"] == 2
+    assert client.get(
+        "/api/price-compare/sessions",
+        headers=bob_headers,
+    ).json()["sessions"] == []
+
+    detail = client.get(
+        f"/api/price-compare/sessions/{session_id}",
+        headers=alice_headers,
+    )
+    assert detail.status_code == 200
+    messages = detail.json()["messages"]
+    assert [item["id"] for item in messages] == [
+        user_message_id,
+        assistant_message_id,
+    ]
+    assert messages[0]["content"] == "当前淘宝有多少商品"
+    assert messages[1]["response"]["which_agent"] == "query"
+    assert messages[1]["response"]["data"]["rowType"] == "count"
+    assert messages[1]["response"]["data"]["count"] == 30
+    assert client.get(
+        f"/api/price-compare/sessions/{session_id}",
+        headers=bob_headers,
+    ).status_code == 404
+
+    assert client.delete(
+        f"/api/price-compare/sessions/{session_id}",
+        headers=bob_headers,
+    ).status_code == 404
+    assert client.delete(
+        f"/api/price-compare/sessions/{session_id}",
+        headers=alice_headers,
+    ).status_code == 200
+    assert client.get(
+        f"/api/price-compare/sessions/{session_id}",
+        headers=alice_headers,
+    ).status_code == 404
 
 
 def test_price_write_generates_audit_task_and_approved_change_is_audited(
@@ -1044,10 +1291,11 @@ def test_price_write_generates_audit_task_and_approved_change_is_audited(
     )
     assert task_response.status_code == 200
     pending = task_response.json()
-    assert pending["status"] == "pending_approval"
-    assert pending["which_agent"] == "audit"
+    assert pending["status"] == "awaiting_human_approval"
+    assert pending["which_agent"] == "human_approval"
     task_id = pending["data"]["id"]
     assert pending["data"]["status"] == "pending"
+    assert pending["data"]["traceId"] == pending["trace_id"]
 
     tasks = client.get(
         "/api/price-compare/audit-tasks",
@@ -1083,6 +1331,552 @@ def test_price_write_generates_audit_task_and_approved_change_is_audited(
     assert change_payload["data"]["rowType"] == "price_change"
     assert change_payload["data"]["rows"][0]["price"] == 18.88
     assert change_payload["data"]["rows"][0]["oldPrice"] == record["price"]
+
+    original_trace = client.get(
+        f"/api/price-compare/trace/{pending['trace_id']}",
+        headers=headers,
+    ).json()
+    original_stages = {event["stage"] for event in original_trace["events"]}
+    assert {
+        "human_approval_agent.run",
+        "human_approval.approved",
+        "human_approval.executed",
+    }.issubset(original_stages)
+
+
+def test_price_nl2sql_uses_pydantic_validation() -> None:
+    valid = ModelQueryPlan.model_validate(
+        {
+            "platform": "taobao",
+            "keyword": "袜子",
+            "priceMin": 20,
+            "priceMax": 100,
+            "scoreMin": 4.5,
+            "scoreExclusive": True,
+            "sort": "score_desc",
+            "limit": 20,
+            "hours": 24,
+            "needClarify": False,
+        }
+    )
+    assert valid.limit == 20
+    assert valid.platform == "taobao"
+    count_valid = ModelQueryPlan.model_validate(
+        {
+            "platform": "jd",
+            "queryMode": "count",
+            "expectedCount": 30,
+            "keyword": None,
+        }
+    )
+    assert count_valid.queryMode == "count"
+    assert count_valid.expectedCount == 30
+
+    with pytest.raises(ValidationError):
+        ModelQueryPlan.model_validate(
+            {
+                "platform": "taobao",
+                "keyword": "袜子",
+                "priceMin": 200,
+                "priceMax": 100,
+            }
+        )
+    with pytest.raises(ValidationError):
+        ModelQueryPlan.model_validate(
+            {"platform": "sqlite_master", "keyword": "袜子"}
+        )
+    with pytest.raises(ValidationError):
+        ModelQueryPlan.model_validate(
+            {
+                "platform": "taobao",
+                "keyword": "袜子",
+                "limit": 201,
+                "unexpected": True,
+            }
+        )
+    with pytest.raises(ValidationError):
+        SQLQuerySpec.model_validate(
+            {
+                "platform": "taobao",
+                "user_id": "usr_1",
+                "keyword": "袜子'; DROP TABLE taobao_goods;--",
+                "limit": 10,
+            }
+        )
+    spec = SQLQuerySpec.model_validate(
+        {
+            "platform": "jd",
+            "user_id": "usr_1",
+            "keyword": "袜子",
+            "priceMax": 100,
+            "scoreMin": 4.5,
+            "sort": "price_asc",
+            "limit": 10,
+        }
+    )
+    assert spec.platform == "jd"
+    assert spec.limit == 10
+    count_spec = SQLQuerySpec.model_validate(
+        {
+            "platform": "jd",
+            "user_id": "usr_1",
+            "queryMode": "count",
+            "limit": 10,
+        }
+    )
+    assert count_spec.queryMode == "count"
+
+
+def test_price_insert_and_delete_need_explicit_human_approval(
+    client: TestClient,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    insert_pending = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "在淘宝新增商品，名称机械键盘，价格 199，销量 500，评分 4.8",
+            "session_id": "price-hitl-insert",
+        },
+    ).json()
+    assert insert_pending["status"] == "awaiting_human_approval"
+    assert insert_pending["which_agent"] == "human_approval"
+    insert_task = insert_pending["data"]
+    assert insert_task["action"] == "insert"
+    assert insert_task["status"] == "pending"
+    assert insert_task["previewSql"].startswith("INSERT INTO taobao_goods")
+
+    before_approval = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条机械键盘"},
+    ).json()
+    assert before_approval["data"]["rows"] == []
+
+    approved_insert = client.post(
+        f"/api/price-compare/audit-tasks/{insert_task['id']}/review",
+        headers=headers,
+        json={"decision": "approved"},
+    )
+    assert approved_insert.status_code == 200
+    assert approved_insert.json()["task"]["resultRows"] == 1
+    inserted = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条机械键盘"},
+    ).json()["data"]["rows"]
+    assert len(inserted) == 1
+    assert inserted[0]["name"] == "机械键盘"
+    record_id = inserted[0]["id"]
+
+    delete_pending = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": f"删除淘宝 id {record_id}",
+            "session_id": "price-hitl-delete",
+        },
+    ).json()
+    assert delete_pending["status"] == "awaiting_human_approval"
+    assert delete_pending["data"]["action"] == "delete"
+    still_there = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条机械键盘"},
+    ).json()["data"]["rows"]
+    assert len(still_there) == 1
+
+    rejected_delete = client.post(
+        f"/api/price-compare/audit-tasks/{delete_pending['data']['id']}/review",
+        headers=headers,
+        json={"decision": "rejected", "reason": "人工拒绝删除"},
+    )
+    assert rejected_delete.status_code == 200
+    assert rejected_delete.json()["task"]["status"] == "rejected"
+    after_reject = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条机械键盘"},
+    ).json()["data"]["rows"]
+    assert len(after_reject) == 1
+
+    delete_again = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": f"删除淘宝 id {record_id}",
+            "session_id": "price-hitl-delete-2",
+        },
+    ).json()
+    approved_delete = client.post(
+        f"/api/price-compare/audit-tasks/{delete_again['data']['id']}/review",
+        headers=headers,
+        json={"decision": "approved"},
+    )
+    assert approved_delete.status_code == 200
+    assert approved_delete.json()["task"]["resultRows"] == 1
+    after_delete = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条机械键盘"},
+    ).json()["data"]["rows"]
+    assert after_delete == []
+
+
+def test_price_read_by_id_and_bulk_update_delete_with_human_approval(
+    client: TestClient,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    user_id = account["user"]["id"]
+    listed = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "拉淘宝 10 条袜子"},
+    ).json()["data"]["rows"]
+    assert listed
+    record = listed[0]
+
+    by_id = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={"message": f"查看淘宝 id {record['id']}", "session_id": "price-read-id"},
+    ).json()
+    assert by_id["status"] == "ok"
+    assert by_id["which_agent"] == "query"
+    assert len(by_id["data"]["rows"]) == 1
+    assert by_id["data"]["rows"][0]["id"] == record["id"]
+    assert by_id["data"]["rows"][0]["name"] == record["name"]
+
+    bulk_update = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "把淘宝低于50的袜子评分改成4.9",
+            "session_id": "price-bulk-update",
+        },
+    ).json()
+    assert bulk_update["status"] == "awaiting_human_approval"
+    assert bulk_update["which_agent"] == "human_approval"
+    update_task = bulk_update["data"]
+    assert update_task["action"] == "update"
+    assert update_task["operation"]["recordId"] is None
+    assert update_task["operation"]["newScore"] == 4.9
+    assert update_task["operation"]["filterPriceMax"] == 50
+    assert update_task["operation"]["filterPriceMaxExclusive"] is True
+
+    updated = client.post(
+        f"/api/price-compare/audit-tasks/{update_task['id']}/review",
+        headers=headers,
+        json={"decision": "approved"},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["task"]["resultRows"] > 0
+    filtered = client.post(
+        "/api/price-compare/agent/query",
+        headers=headers,
+        json={"text": "淘宝低于50的袜子 20 条"},
+    ).json()["data"]["rows"]
+    assert filtered
+    assert all(row["score"] == 4.9 for row in filtered)
+
+    with transaction() as connection:
+        before_count = sum(
+            connection.execute(
+                f"""
+                SELECT COUNT(*) AS count FROM {table}
+                WHERE user_id = ?
+                  AND (name LIKE '%袜%' OR keyword = '袜子')
+                  AND price > 40
+                """,
+                (user_id,),
+            ).fetchone()["count"]
+            for table in ("taobao_goods", "pdd_goods", "jd_goods")
+        )
+    assert before_count > 0
+    bulk_delete = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "将数据库中价格高于40的袜子都删掉",
+            "session_id": "price-bulk-delete",
+        },
+    ).json()
+    assert bulk_delete["status"] == "awaiting_human_approval"
+    delete_task = bulk_delete["data"]
+    assert delete_task["action"] == "delete"
+    assert delete_task["operation"]["recordId"] is None
+    assert delete_task["operation"]["priceMin"] == 40
+    assert delete_task["operation"]["priceMinExclusive"] is True
+    assert "确认后将删除" in bulk_delete["message"]
+
+    with transaction() as connection:
+        still_there = sum(
+            connection.execute(
+                f"""
+                SELECT COUNT(*) AS count FROM {table}
+                WHERE user_id = ?
+                  AND (name LIKE '%袜%' OR keyword = '袜子')
+                  AND price > 40
+                """,
+                (user_id,),
+            ).fetchone()["count"]
+            for table in ("taobao_goods", "pdd_goods", "jd_goods")
+        )
+    assert still_there == before_count
+
+    deleted = client.post(
+        f"/api/price-compare/audit-tasks/{delete_task['id']}/review",
+        headers=headers,
+        json={"decision": "approved"},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["task"]["resultRows"] == before_count
+    with transaction() as connection:
+        after_count = sum(
+            connection.execute(
+                f"""
+                SELECT COUNT(*) AS count FROM {table}
+                WHERE user_id = ?
+                  AND (name LIKE '%袜%' OR keyword = '袜子')
+                  AND price > 40
+                """,
+                (user_id,),
+            ).fetchone()["count"]
+            for table in ("taobao_goods", "pdd_goods", "jd_goods")
+        )
+    assert after_count == 0
+
+
+def test_price_compare_langgraph_uses_account_model_and_unified_trace(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    saved = client.put(
+        "/api/auth/model-config",
+        headers=headers,
+        json={
+            "baseUrl": "https://chat.example.com/v1",
+            "model": "chat-model",
+            "apiKey": "chat-key-111111",
+        },
+    )
+    assert saved.status_code == 200
+    calls: list[str] = []
+
+    async def fake_complete(messages, **kwargs):
+        system = messages[0].content
+        human = messages[1].content
+        if "主 Agent（Supervisor）" in system:
+            if "执行历史：[]" in human:
+                calls.append("main_query")
+                next_agent = "query_agent"
+            elif '"agent": "query_agent"' in human and '"agent": "report_agent"' not in human:
+                calls.append("main_report")
+                next_agent = "report_agent"
+            else:
+                calls.append("main_finalize")
+                next_agent = "finalize"
+            content = json.dumps(
+                {
+                    "next": next_agent,
+                    "keyword": "袜子",
+                    "filters": {
+                        "priceMin": None,
+                        "priceMax": 100,
+                        "scoreMin": None,
+                        "salesMin": None,
+                    },
+                    "reason": "先查库再生成报告",
+                },
+                ensure_ascii=False,
+            )
+        elif "条件解析器" in system:
+            calls.append("query")
+            content = json.dumps(
+                {
+                    "platform": "taobao",
+                    "keyword": "袜子",
+                    "priceMin": None,
+                    "priceMax": 100,
+                    "scoreMin": None,
+                    "scoreExclusive": False,
+                    "salesMin": None,
+                    "sort": "score_desc",
+                    "limit": 7,
+                    "hours": None,
+                    "needClarify": False,
+                    "clarifyQuestion": None,
+                },
+                ensure_ascii=False,
+            )
+        elif "表达润色器" in system:
+            calls.append("report")
+            template = human.split("待润色报告：\n", 1)[1]
+            content = template.replace("综合最优为", "综合推荐")
+        else:
+            raise AssertionError(f"unexpected prompt: {system[:80]}")
+        return Completion(
+            content=content,
+            input_tokens=120,
+            output_tokens=45,
+            latency_ms=18,
+            fallback=False,
+        )
+
+    monkeypatch.setattr(
+        price_service,
+        "model_connection",
+        lambda _config=None: object(),
+    )
+    monkeypatch.setattr(price_service, "complete_llm", fake_complete)
+    response = client.post(
+        "/api/price-compare/chat",
+        headers=headers,
+        json={
+            "message": "查淘宝低于 100 的袜子，给份报告",
+            "session_id": "price-llm-session",
+        },
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["which_agent"] == "query+report"
+    assert len(payload["data"]["rows"]) == 7
+    assert "综合推荐" in payload["report_text"]
+    assert calls == [
+        "main_query",
+        "query",
+        "main_report",
+        "report",
+        "main_finalize",
+    ]
+
+    unified = client.get(
+        f"/api/traces/{payload['trace_id']}",
+        headers=headers,
+    )
+    assert unified.status_code == 200
+    trace_payload = unified.json()
+    assert trace_payload["trace"]["traceType"] == "price"
+    event_types = {item["event_type"] for item in trace_payload["events"]}
+    assert {
+        "main_agent.decision",
+        "query_agent.run",
+        "report_agent.run",
+        "output.response",
+    }.issubset(event_types)
+    assert len(trace_payload["events"]) <= 8
+    main_events = [
+        item
+        for item in trace_payload["events"]
+        if item["event_type"] == "main_agent.decision"
+    ]
+    assert len(main_events) == 3
+    first_main_detail = main_events[0]["payload"]["detail"]
+    assert first_main_detail["selectedAgent"] == "query_agent"
+    assert first_main_detail["modelCall"]["agent"] == "main_agent"
+    assert "查淘宝低于 100 的袜子" in first_main_detail["modelCall"]["input"]["user"]
+    assert "system" not in first_main_detail["modelCall"]["input"]
+    assert first_main_detail["modelCall"]["input"]["systemPromptExposed"] is False
+    assert "query_agent" in first_main_detail["modelCall"]["output"]
+    assert main_events[1]["payload"]["detail"]["selectedAgent"] == "report_agent"
+    assert main_events[2]["payload"]["detail"]["selectedAgent"] == "finalize"
+    query_event = next(
+        item
+        for item in trace_payload["events"]
+        if item["event_type"] == "query_agent.run"
+    )
+    query_detail = query_event["payload"]["detail"]
+    assert query_detail["modelCall"]["agent"] == "query_agent"
+    assert query_detail["modelCall"]["validation"] == "pydantic_passed"
+    assert query_detail["modelCall"]["input"]["user"]
+    assert "taobao" in query_detail["modelCall"]["output"]
+    report_event = next(
+        item
+        for item in trace_payload["events"]
+        if item["event_type"] == "report_agent.run"
+    )
+    report_detail = report_event["payload"]["detail"]
+    assert report_detail["modelCall"]["agent"] == "report_agent"
+    assert report_detail["modelCall"]["validation"] == "numbers_passed"
+    assert "待润色报告" in report_detail["modelCall"]["input"]["user"]
+    assert "综合推荐" in report_detail["modelCall"]["output"]
+    assert "综合推荐" in report_detail["report"]
+    request_event = trace_payload["events"][0]
+    assert request_event["event_type"] == "http.request"
+    assert request_event["payload"]["detail"]["framework"] == "langgraph"
+
+    listed = client.get(
+        f"/api/traces?query={payload['trace_id']}",
+        headers=headers,
+    ).json()["traces"]
+    assert listed[0]["traceType"] == "price"
+    assert listed[0]["traceId"] == payload["trace_id"]
+
+    monitor = client.get("/api/monitor/stats", headers=headers).json()
+    features = {item["feature"]: item for item in monitor["byFeature"]}
+    for feature, label in (
+        ("price-main", "比价主 Agent"),
+        ("price-query", "比价查库 Agent"),
+        ("price-report", "比价报告 Agent"),
+    ):
+        assert features[feature]["label"] == label
+    assert features["price-main"]["calls"] == 3
+    assert features["price-main"]["tokens"] == 3 * (120 + 45)
+    assert features["price-query"]["calls"] == 1
+    assert features["price-query"]["tokens"] == 120 + 45
+    assert features["price-report"]["calls"] == 1
+    assert features["price-report"]["tokens"] == 120 + 45
+
+
+def test_unified_trace_hides_system_prompts_from_existing_records(
+    client: TestClient,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    trace_id = f"price-legacy-{uuid.uuid4().hex[:10]}"
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO trace_log (
+                trace_id, user_id, stage, level, message,
+                detail, duration_ms, created_at
+            ) VALUES (?, ?, ?, 'info', ?, ?, 10, ?)
+            """,
+            (
+                trace_id,
+                account["user"]["id"],
+                "main_agent.decision",
+                "历史模型记录",
+                json.dumps(
+                    {
+                        "modelCall": {
+                            "agent": "main_agent",
+                            "input": {
+                                "system": "TOP SECRET SYSTEM PROMPT",
+                                "user": "公开输入",
+                            },
+                            "output": "公开输出",
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+                "2026-12-19T12:00:00+00:00",
+            ),
+        )
+    response = client.get(
+        f"/api/traces/{trace_id}",
+        headers=headers,
+    )
+    assert response.status_code == 200
+    assert "TOP SECRET SYSTEM PROMPT" not in response.text
+    assert HIDDEN_SYSTEM_PROMPT in response.text
+    detail = response.json()["events"][0]["payload"]["detail"]
+    assert detail["modelCall"]["input"]["system"] == HIDDEN_SYSTEM_PROMPT
+    assert detail["modelCall"]["input"]["user"] == "公开输入"
 
 
 def test_account_model_config_is_reused_by_qx_chat(client: TestClient) -> None:

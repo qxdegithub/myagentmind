@@ -390,7 +390,18 @@ export default function QxChatPage() {
             <span><History size={13} /> HISTORY</span>
             <strong>历史会话</strong>
           </div>
-          <small>{sessions.length}</small>
+          <div className="xz-history-actions">
+            <small>{sessions.length}</small>
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={newConversation}
+              aria-label="新对话"
+              title="新对话"
+            >
+              <MessageSquarePlus size={14} />
+            </button>
+          </div>
         </div>
         <div className="xz-history-list">
           {loadingHistory && (
@@ -438,17 +449,6 @@ export default function QxChatPage() {
       </aside>
 
       <section className="xz-conversation">
-        <div className="xz-conversation-heading">
-          <div>
-            <span>QX CUSTOMER SERVICE</span>
-            <h2>QX客服</h2>
-            <p>订单查询 · 商品咨询 · 退款退货 · RAG · LangGraph · 人工审批</p>
-          </div>
-          <button className="btn ghost small" onClick={newConversation}>
-            <MessageSquarePlus size={14} /> 新对话
-          </button>
-        </div>
-
         <div className="xz-message-list">
           {!messages.length && !loadingHistory && (
             <div className="xz-welcome">

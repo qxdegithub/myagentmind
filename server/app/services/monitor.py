@@ -11,8 +11,14 @@ from ..database import connect
 
 FEATURE_NAMES = {
     "chat": "对话助手",
-    "knowledge": "知识助手",
+    "knowledge": "个人知识库",
     "qx": "QX客服",
+    "price-compare": "比价助手",
+    "price-main": "比价主 Agent",
+    "price-chat": "比价聊天 Agent",
+    "price-route": "比价路由 Agent",
+    "price-query": "比价查库 Agent",
+    "price-report": "比价报告 Agent",
 }
 
 
