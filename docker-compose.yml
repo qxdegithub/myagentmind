@@ -1,0 +1,134 @@
+services:
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.18
+    container_name: workmind-core-etcd
+    restart: unless-stopped
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: >-
+      etcd
+      -advertise-client-urls=http://etcd:2379
+      -listen-client-urls=http://0.0.0.0:2379
+      --data-dir=/etcd
+    volumes:
+      - workmind-core-etcd:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+
+  minio:
+    image: docker.1panel.live/bitnamilegacy/minio:latest
+    container_name: workmind-core-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+      MINIO_DEFAULT_BUCKETS: milvus
+    volumes:
+      - workmind-core-minio:/bitnami/minio/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+
+  milvus:
+    image: docker.1ms.run/milvusdb/milvus:v2.4.15
+    container_name: workmind-core-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - workmind-core-milvus:/var/lib/milvus
+    ports:
+      - "19530:19530"
+      - "9091:9091"
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  qx-agent:
+    build:
+      context: ./integrations/qx-agent
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: workmind-core-qx-agent
+    restart: unless-stopped
+    environment:
+      PORT: 8000
+      AGENT_COURSE_OFFLINE_RAG: "1"
+      AGENT_COURSE_OFFLINE_FACTS: "1"
+      AGENT_USE_LOCAL_FACTS_ONLY: "1"
+      QX_TRACE_DB_PATH: /app/data/workmind.db
+    volumes:
+      - workmind-core-data:/app/data
+    ports:
+      - "18080:8000"
+
+  server:
+    build:
+      context: ./server
+      dockerfile: Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    container_name: workmind-core-server
+    restart: unless-stopped
+    environment:
+      APP_ENV: production
+      PORT: 8000
+      DATA_DIR: /app/data
+      ALLOWED_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.deepseek.com/v1}
+      PRIMARY_MODEL: ${PRIMARY_MODEL:-deepseek-chat}
+      AI_DEMO_MODE: ${AI_DEMO_MODE:-false}
+      AUTH_TOKEN_DAYS: ${AUTH_TOKEN_DAYS:-7}
+      MILVUS_URI: http://milvus:19530
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-myagentmind_chunks}
+      QX_AGENT_URL: http://qx-agent:8000
+      MINERU_API_URL: ${MINERU_API_URL:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - workmind-core-data:/app/data
+    depends_on:
+      milvus:
+        condition: service_healthy
+      qx-agent:
+        condition: service_healthy
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: workmind-core-frontend
+    restart: unless-stopped
+    depends_on:
+      server:
+        condition: service_healthy
+    ports:
+      - "5173:80"
+
+volumes:
+  workmind-core-data:
+  workmind-core-etcd:
+  workmind-core-minio:
+  workmind-core-milvus:

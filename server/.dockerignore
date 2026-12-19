@@ -1,0 +1,9 @@
+.venv
+data
+.pytest_cache
+__pycache__
+*.pyc
+tests
+.env
+.DS_Store
+*.log

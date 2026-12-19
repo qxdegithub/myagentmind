@@ -1,0 +1,12 @@
+.DS_Store
+.env
+server/.env
+server/.venv/
+server/__pycache__/
+server/.pytest_cache/
+server/.test-data/
+server/data/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.pyc
