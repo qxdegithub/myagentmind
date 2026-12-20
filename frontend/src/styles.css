@@ -7484,6 +7484,35 @@ textarea.input {
   min-height: 190px;
 }
 
+.prompt-delete-confirm {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--danger) 32%, var(--border));
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--danger) 7%, var(--surface));
+}
+
+.prompt-delete-confirm strong {
+  color: var(--danger);
+  font-size: 11px;
+}
+
+.prompt-delete-confirm p {
+  margin: 2px 0 0;
+  color: var(--text-2);
+  font-size: 10px;
+}
+
+.prompt-delete-confirm-actions {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 7px;
+}
+
 .prompt-editor-actions {
   display: flex;
   flex-wrap: wrap;
@@ -7509,6 +7538,15 @@ textarea.input {
   .contract-field-rows > div,
   .prompt-fields-editor > div:not(.prompt-fields-heading) {
     grid-template-columns: 1fr;
+  }
+
+  .prompt-delete-confirm {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .prompt-delete-confirm-actions {
+    justify-content: flex-end;
   }
 }
 

@@ -32,6 +32,7 @@ export default function PromptLibraryModal({
   const [fields, setFields] = useState<ExtractField[]>([{ name: '', requirement: '' }])
   const [content, setContent] = useState('')
   const [busy, setBusy] = useState(false)
+  const [confirmingDelete, setConfirmingDelete] = useState(false)
 
   async function loadList() {
     try {
@@ -50,6 +51,7 @@ export default function PromptLibraryModal({
 
   async function choose(item: PromptLibraryItem) {
     setCreating(false)
+    setConfirmingDelete(false)
     try {
       const detail = await api.get<PromptLibraryDetail>(
         `/api/prompt-library/${item.id}`,
@@ -74,6 +76,7 @@ export default function PromptLibraryModal({
   function startCreating() {
     setSelected(null)
     setCreating(true)
+    setConfirmingDelete(false)
     setName('')
     setRemark('')
     setFields([{ name: '', requirement: '' }])
@@ -139,11 +142,18 @@ export default function PromptLibraryModal({
   }
 
   async function remove() {
-    if (!selected || !window.confirm(`确定删除“${selected.name}”吗？`)) return
+    if (!selected) return
+    setBusy(true)
     try {
-      await api.delete(`/api/prompt-library/${selected.id}`)
+      const result = await api.delete<{ success: boolean }>(
+        `/api/prompt-library/${selected.id}`,
+      )
+      if (!result.success) {
+        throw new Error('提示词不存在或已经被删除')
+      }
       setSelected(null)
       setCreating(false)
+      setConfirmingDelete(false)
       setName('')
       setRemark('')
       setFields([{ name: '', requirement: '' }])
@@ -152,6 +162,8 @@ export default function PromptLibraryModal({
       toast.success('提示词已删除')
     } catch (error) {
       toast.error((error as Error).message)
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -170,7 +182,7 @@ export default function PromptLibraryModal({
           <div>
             <span>EXTRACTION PROMPTS</span>
             <h2>提示词库</h2>
-            <p>提示词正文保存在当前账号独立目录，数据库只保存元信息。</p>
+            <p>提示词与正文均按当前账号保存在数据库中。</p>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="关闭提示词库">
             <X size={17} />
@@ -317,13 +329,43 @@ export default function PromptLibraryModal({
                     required
                   />
                 </label>
+                {selected && confirmingDelete && (
+                  <div
+                    className="prompt-delete-confirm"
+                    role="alertdialog"
+                    aria-label="确认删除提示词"
+                  >
+                    <div>
+                      <strong>确认删除“{selected.name}”？</strong>
+                      <p>删除后该提示词不会再出现在当前账号的提示词库中。</p>
+                    </div>
+                    <div className="prompt-delete-confirm-actions">
+                      <button
+                        type="button"
+                        className="btn ghost small"
+                        disabled={busy}
+                        onClick={() => setConfirmingDelete(false)}
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger-ghost small"
+                        disabled={busy}
+                        onClick={() => void remove()}
+                      >
+                        {busy ? '删除中...' : '确认删除'}
+                      </button>
+                    </div>
+                  </div>
+                )}
                 <div className="prompt-editor-actions">
                   {selected && (
                     <button
                       type="button"
                       className="btn danger-ghost"
                       disabled={busy}
-                      onClick={() => void remove()}
+                      onClick={() => setConfirmingDelete(true)}
                     >
                       <Trash2 size={14} /> 删除
                     </button>
