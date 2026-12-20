@@ -2662,3 +2662,70 @@ def test_file_extract_records_model_calls_in_monitor(
     assert [row["output_tokens"] for row in rows] == [20, 12]
     assert [row["latency_ms"] for row in rows] == [120, 95]
 
+
+def test_file_extract_repairs_non_json_model_output_and_accepts_fences(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    prompt = client.post(
+        "/api/prompt-library",
+        headers=headers,
+        json={
+            "name": "简历姓名提取",
+            "related_fields": [{"name": "姓名"}],
+            "remark": "使用原始提示词",
+            "prompt_content": "请从简历中准确提取姓名。",
+            "source_type": "manual",
+        },
+    ).json()
+    completions = [
+        Completion(
+            content="姓名是星海科技有限公司",
+            input_tokens=70,
+            output_tokens=10,
+            latency_ms=80,
+        ),
+        Completion(
+            content='```json\n{"姓名":"星海科技有限公司"}\n```',
+            input_tokens=50,
+            output_tokens=8,
+            latency_ms=65,
+        ),
+    ]
+    captured_messages: list[list] = []
+
+    async def fake_complete(messages, **_kwargs):
+        captured_messages.append(messages)
+        return completions.pop(0)
+
+    monkeypatch.setattr(
+        file_extract_service,
+        "model_connection",
+        lambda _config: object(),
+    )
+    monkeypatch.setattr(file_extract_service, "complete", fake_complete)
+
+    response = client.post(
+        "/api/file-extract",
+        headers=headers,
+        data={"prompt_id": str(prompt["id"])},
+        files={"file": ("resume.docx", make_contract_docx())},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["prompt_source"] == "user_selected"
+    assert payload["used_prompt_content"] == "请从简历中准确提取姓名。"
+    assert payload["extract_result"] == {"姓名": "星海科技有限公司"}
+    assert len(captured_messages) == 2
+    first_system_prompt = captured_messages[0][0].content
+    assert "请从简历中准确提取姓名。" in first_system_prompt
+    assert "只输出一个标准 JSON 对象" in first_system_prompt
+
+    stats = client.get("/api/monitor/stats", headers=headers).json()
+    file_feature = next(
+        item for item in stats["byFeature"] if item["feature"] == "file-extract"
+    )
+    assert file_feature["calls"] == 2
+

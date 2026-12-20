@@ -33,6 +33,16 @@ PROMPT_SYSTEM_TEMPLATE = """你是提示词生成专家。
 5. 文档中不存在的字段，值填 null；
 6. 只输出生成的提示词本身，不要输出额外评论。"""
 
+FIELD_EXTRACTION_OUTPUT_CONTRACT = """必须遵守以下输出契约：
+1. 最终只输出一个标准 JSON 对象；
+2. JSON 的 key 必须与字段清单中的字段名称完全一致；
+3. 文档中不存在的字段值必须为 null，不得编造；
+4. 不要输出解释、备注、前后说明、Markdown 代码块标记或 JSON 之外的任何文字。"""
+
+JSON_REPAIR_SYSTEM_PROMPT = """你是 JSON 输出修复器。
+请把用户提供的模型原始输出转换成符合字段清单的标准 JSON 对象。
+只输出一个 JSON 对象，不要解释，不要 Markdown 代码块，不要输出额外文字。"""
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -517,14 +527,76 @@ def _local_field_value(name: str, requirement: str, markdown: str) -> Any:
     return value
 
 
-def _strict_json(raw: str) -> dict:
+def _strict_json(raw: str, fields: list[dict] | None = None) -> dict:
+    text = raw.lstrip("\ufeff").strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+        text = re.sub(r"\s*```$", "", text)
     try:
-        payload = json.loads(raw.strip())
-    except json.JSONDecodeError as exc:
-        raise ValueError("字段提取结果不是合法 JSON") from exc
-    if not isinstance(payload, dict):
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        payload = None
+    if isinstance(payload, dict):
+        return payload
+    if payload is not None:
         raise ValueError("字段提取结果必须是 JSON 对象")
-    return payload
+
+    decoder = json.JSONDecoder()
+    expected_names = {
+        str(field.get("name", ""))
+        for field in fields or []
+        if str(field.get("name", "")).strip()
+    }
+    candidates: list[tuple[int, int, int, dict]] = []
+    for index, character in enumerate(text):
+        if character != "{":
+            continue
+        try:
+            candidate, _ = decoder.raw_decode(text[index:])
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(candidate, dict):
+            continue
+        matched = len(expected_names & set(candidate))
+        candidates.append((matched, len(candidate), -index, candidate))
+    if candidates:
+        return max(candidates, key=lambda item: item[:3])[3]
+    raise ValueError("字段提取结果不是合法 JSON")
+
+
+def _local_extract_fields(
+    markdown: str,
+    fields: list[dict],
+) -> tuple[str, dict]:
+    result = {
+        field["name"]: _local_field_value(
+            field["name"],
+            field.get("requirement", ""),
+            markdown,
+        )
+        for field in fields
+    }
+    return json.dumps(result, ensure_ascii=False), result
+
+
+def _record_extraction_usage(
+    *,
+    user_id: str | None,
+    trace_id: str | None,
+    suffix: str,
+    completion: Any,
+) -> None:
+    if not user_id:
+        return
+    used_model = not completion.fallback
+    record_call(
+        user_id=user_id,
+        feature="file-extract",
+        input_tokens=completion.input_tokens if used_model else 0,
+        output_tokens=completion.output_tokens if used_model else 0,
+        latency_ms=completion.latency_ms,
+        trace_id=f"{trace_id}:{suffix}" if trace_id else None,
+    )
 
 
 async def extract_contract_fields(
@@ -537,15 +609,7 @@ async def extract_contract_fields(
     trace_id: str | None = None,
 ) -> tuple[str, dict]:
     if not model_connection(model_config):
-        result = {
-            field["name"]: _local_field_value(
-                field["name"],
-                field.get("requirement", ""),
-                markdown,
-            )
-            for field in fields
-        }
-        raw = json.dumps(result, ensure_ascii=False)
+        raw, result = _local_extract_fields(markdown, fields)
         if user_id:
             record_call(
                 user_id=user_id,
@@ -555,24 +619,60 @@ async def extract_contract_fields(
         return raw, result
     completion = await complete(
         [
-            SystemMessage(content=prompt_content),
+            SystemMessage(
+                content=(
+                    f"{prompt_content.strip()}\n\n"
+                    f"{FIELD_EXTRACTION_OUTPUT_CONTRACT}"
+                )
+            ),
             HumanMessage(content=markdown),
         ],
         temperature=0,
         model_config=model_config,
     )
-    if user_id:
-        used_model = not completion.fallback
-        record_call(
-            user_id=user_id,
-            feature="file-extract",
-            input_tokens=completion.input_tokens if used_model else 0,
-            output_tokens=completion.output_tokens if used_model else 0,
-            latency_ms=completion.latency_ms,
-            trace_id=f"{trace_id}:extract" if trace_id else None,
-        )
+    _record_extraction_usage(
+        user_id=user_id,
+        trace_id=trace_id,
+        suffix="extract",
+        completion=completion,
+    )
+    if completion.fallback:
+        return _local_extract_fields(markdown, fields)
     raw = completion.content.strip()
-    return raw, _strict_json(raw)
+    try:
+        return raw, _strict_json(raw, fields)
+    except ValueError:
+        repair_input = {
+            "expected_field_names": [
+                str(field.get("name", "")).strip()
+                for field in fields
+                if str(field.get("name", "")).strip()
+            ],
+            "raw_output": raw,
+        }
+        repair = await complete(
+            [
+                SystemMessage(content=JSON_REPAIR_SYSTEM_PROMPT),
+                HumanMessage(
+                    content=json.dumps(repair_input, ensure_ascii=False)
+                ),
+            ],
+            temperature=0,
+            model_config=model_config,
+        )
+        _record_extraction_usage(
+            user_id=user_id,
+            trace_id=trace_id,
+            suffix="extract:repair",
+            completion=repair,
+        )
+        if not repair.fallback:
+            repaired_raw = repair.content.strip()
+            try:
+                return repaired_raw, _strict_json(repaired_raw, fields)
+            except ValueError:
+                pass
+        return _local_extract_fields(markdown, fields)
 
 
 async def run_contract_extract(
