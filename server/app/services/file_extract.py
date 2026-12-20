@@ -114,7 +114,7 @@ def _owned_prompt_row(user_id: str, prompt_id: int):
 
 def get_prompt_detail(user_id: str, prompt_id: int) -> dict:
     row = _owned_prompt_row(user_id, prompt_id)
-    content = row["prompt_content"] or ""
+    content = _repair_saved_prompt(row)
     return {
         "id": row["id"],
         "name": row["prompt_name"],
@@ -376,6 +376,49 @@ def _local_prompt(doc_type: str, fields: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _is_demo_fallback_prompt(content: str) -> bool:
+    return (
+        "本地演示回复" in content
+        and "当前对话模块已经接通前端" in content
+    )
+
+
+def _repair_saved_prompt(row: Any) -> str:
+    content = str(row["prompt_content"] or "")
+    if (
+        row["source_type"] != "auto_generated"
+        or not _is_demo_fallback_prompt(content)
+    ):
+        return content
+    try:
+        fields = normalize_fields(
+            json.loads(row["related_fields"] or "[]"),
+            required=False,
+        )
+    except (TypeError, ValueError, json.JSONDecodeError):
+        fields = []
+    doc_type = str(row["prompt_name"] or "").removesuffix("-提取提示词").strip()
+    repaired = _local_prompt(doc_type or "文件", fields)
+    with transaction() as connection:
+        connection.execute(
+            """
+            UPDATE user_prompt_library
+            SET prompt_content = ?, updated_at = ?
+            WHERE id = ? AND user_id = ?
+              AND source_type = 'auto_generated'
+              AND prompt_content = ?
+            """,
+            (
+                repaired,
+                _now_iso(),
+                row["id"],
+                row["user_id"],
+                content,
+            ),
+        )
+    return repaired
+
+
 async def generate_extraction_prompt(
     *,
     doc_type: str,
@@ -417,8 +460,8 @@ async def generate_extraction_prompt(
             trace_id=f"{trace_id}:prompt" if trace_id else None,
         )
     content = result.content.strip()
-    if not content:
-        raise ValueError("提示词生成结果为空")
+    if result.fallback or _is_demo_fallback_prompt(content) or not content:
+        return _local_prompt(clean_type, normalized)
     return content
 
 

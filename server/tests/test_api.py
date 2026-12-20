@@ -2729,3 +2729,113 @@ def test_file_extract_repairs_non_json_model_output_and_accepts_fences(
     )
     assert file_feature["calls"] == 2
 
+
+def test_file_extract_generation_uses_local_prompt_when_demo_model_fallback(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    completions = [
+        Completion(
+            content=(
+                "这是对“简历”的本地演示回复。\n\n"
+                "当前对话模块已经接通前端、SSE 流式输出、会话持久化和用量统计。"
+            ),
+            input_tokens=60,
+            output_tokens=30,
+            latency_ms=45,
+            fallback=True,
+        ),
+        Completion(
+            content='{"名字":"张三","技能栈":"Python","项目名称":"Agent"}',
+            input_tokens=80,
+            output_tokens=20,
+            latency_ms=90,
+        ),
+    ]
+
+    async def fake_complete(*_args, **_kwargs):
+        return completions.pop(0)
+
+    monkeypatch.setattr(
+        file_extract_service,
+        "model_connection",
+        lambda _config: object(),
+    )
+    monkeypatch.setattr(file_extract_service, "complete", fake_complete)
+
+    response = client.post(
+        "/api/file-extract",
+        headers=headers,
+        data={
+            "doc_type": "简历",
+            "fields": json.dumps(
+                [
+                    {"name": "名字"},
+                    {"name": "技能栈"},
+                    {"name": "项目名称"},
+                ],
+                ensure_ascii=False,
+            ),
+        },
+        files={"file": ("resume.docx", make_contract_docx())},
+    )
+    assert response.status_code == 200
+    payload = response.json()
+    assert "本地演示回复" not in payload["used_prompt_content"]
+    assert "当前对话模块已经接通前端" not in payload["used_prompt_content"]
+    assert "名字" in payload["used_prompt_content"]
+    assert "技能栈" in payload["used_prompt_content"]
+    assert "项目名称" in payload["used_prompt_content"]
+    assert "只输出标准 JSON" in payload["used_prompt_content"]
+    assert payload["extract_result"] == {
+        "名字": "张三",
+        "技能栈": "Python",
+        "项目名称": "Agent",
+    }
+
+
+def test_saved_demo_fallback_auto_prompt_is_repaired(client: TestClient) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    fields = [{"name": "名字"}, {"name": "技能栈"}]
+    bad_content = (
+        "这是对“简历”的本地演示回复。\n\n"
+        "当前对话模块已经接通前端、SSE 流式输出、会话持久化和用量统计。"
+    )
+    with transaction() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO user_prompt_library (
+                user_id, prompt_name, related_fields, remark,
+                source_type, prompt_content, created_at, updated_at, is_deleted
+            ) VALUES (?, '简历-提取提示词', ?, '', 'auto_generated', ?, ?, ?, 0)
+            """,
+            (
+                account["user"]["id"],
+                json.dumps(fields, ensure_ascii=False),
+                bad_content,
+                "2026-12-20T00:00:00+00:00",
+                "2026-12-20T00:00:00+00:00",
+            ),
+        )
+        prompt_id = int(cursor.lastrowid)
+
+    detail = client.get(
+        f"/api/prompt-library/{prompt_id}",
+        headers=headers,
+    )
+    assert detail.status_code == 200
+    content = detail.json()["prompt_content"]
+    assert "本地演示回复" not in content
+    assert "名字" in content
+    assert "技能栈" in content
+
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT prompt_content FROM user_prompt_library WHERE id = ?",
+            (prompt_id,),
+        ).fetchone()
+    assert row["prompt_content"] == content
+
