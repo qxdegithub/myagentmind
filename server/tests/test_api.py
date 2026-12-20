@@ -2839,3 +2839,77 @@ def test_saved_demo_fallback_auto_prompt_is_repaired(client: TestClient) -> None
         ).fetchone()
     assert row["prompt_content"] == content
 
+
+def test_prompt_library_regenerates_in_place(client: TestClient) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    prompt = client.post(
+        "/api/prompt-library",
+        headers=headers,
+        json={
+            "name": "简历-提取提示词",
+            "related_fields": [{"name": "名字"}, {"name": "技能栈"}],
+            "remark": "旧备注",
+            "prompt_content": "旧提示词正文",
+            "source_type": "manual",
+        },
+    )
+    assert prompt.status_code == 200
+    prompt_id = prompt.json()["id"]
+
+    regenerated = client.post(
+        f"/api/prompt-library/{prompt_id}/regenerate",
+        headers=headers,
+        json={
+            "name": "简历-提取提示词",
+            "related_fields": [
+                {"name": "名字", "requirement": "提取真实姓名"},
+                {"name": "技能栈"},
+            ],
+            "remark": "重新生成",
+        },
+    )
+    assert regenerated.status_code == 200
+    payload = regenerated.json()
+    assert payload["id"] == prompt_id
+    assert payload["name"] == "简历-提取提示词"
+    assert payload["remark"] == "重新生成"
+    assert "旧提示词正文" != payload["prompt_content"]
+    assert "名字" in payload["prompt_content"]
+    assert "技能栈" in payload["prompt_content"]
+    assert "只输出标准 JSON" in payload["prompt_content"]
+    assert payload["related_fields"][0]["requirement"] == "提取真实姓名"
+
+    prompts = client.get(
+        "/api/prompt-library/list",
+        headers=headers,
+    ).json()["prompts"]
+    assert [item["id"] for item in prompts] == [prompt_id]
+
+    detail = client.get(
+        f"/api/prompt-library/{prompt_id}",
+        headers=headers,
+    ).json()
+    assert detail["prompt_content"] == payload["prompt_content"]
+
+    with connect() as connection:
+        usage = connection.execute(
+            """
+            SELECT trace_id, input_tokens, output_tokens
+            FROM model_usage_calls
+            WHERE user_id = ? AND feature = 'file-extract'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (account["user"]["id"],),
+        ).fetchone()
+        trace = connection.execute(
+            """
+            SELECT step_name FROM file_extract_log
+            WHERE user_id = ? AND step_name = 'generate_extract_prompt'
+            ORDER BY id DESC LIMIT 1
+            """,
+            (account["user"]["id"],),
+        ).fetchone()
+    assert usage["trace_id"].endswith(":prompt")
+    assert trace["step_name"] == "generate_extract_prompt"
+

@@ -465,6 +465,53 @@ async def generate_extraction_prompt(
     return content
 
 
+async def regenerate_prompt(
+    user_id: str,
+    prompt_id: int,
+    *,
+    name: str,
+    related_fields: list[dict] | None,
+    remark: str,
+    model_config: dict,
+) -> dict:
+    _owned_prompt_row(user_id, prompt_id)
+    clean_name = name.strip()
+    if not clean_name:
+        raise ValueError("提示词名称不能为空")
+    fields = normalize_fields(related_fields, required=True)
+    doc_type = clean_name.removesuffix("-提取提示词").strip() or clean_name
+    trace_id = f"file-prompt-{uuid.uuid4().hex[:20]}"
+    input_payload = {
+        "prompt_id": prompt_id,
+        "doc_type": doc_type,
+        "field_list": fields,
+    }
+    content = await generate_extraction_prompt(
+        doc_type=doc_type,
+        fields=fields,
+        model_config=model_config,
+        user_id=user_id,
+        trace_id=trace_id,
+    )
+    updated = update_prompt(
+        user_id,
+        prompt_id,
+        name=clean_name,
+        related_fields=fields,
+        remark=remark,
+        prompt_content=content,
+    )
+    add_contract_log(
+        trace_id=trace_id,
+        user_id=user_id,
+        step_name="generate_extract_prompt",
+        step_desc="根据当前字段清单重新生成提示词",
+        input_payload=input_payload,
+        output_payload={"prompt_content": content, "prompt_id": prompt_id},
+    )
+    return updated
+
+
 DIGITS = "零壹贰叁肆伍陆柒捌玖"
 UNITS = ["", "拾", "佰", "仟"]
 BIG_UNITS = ["", "万", "亿", "兆"]

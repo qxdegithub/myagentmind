@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react'
-import { FilePlus2, Plus, Save, Trash2, X } from 'lucide-react'
+import { FilePlus2, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { useApp } from '@/context/AppContext'
 import { api, formatTime } from '@/lib/api'
 import type {
@@ -94,7 +94,7 @@ export default function PromptLibraryModal({
       .filter((field) => field.name)
   }
 
-  async function save(sourceType: 'manual' | 'copied' | 'update') {
+  async function save(sourceType: 'manual' | 'update') {
     if (!name.trim() || !content.trim()) {
       toast.warning('请填写提示词名称和正文')
       return
@@ -130,9 +130,7 @@ export default function PromptLibraryModal({
       toast.success(
         sourceType === 'update'
           ? '提示词已保存'
-          : sourceType === 'copied'
-            ? '已另存为新提示词'
-            : '提示词已创建',
+          : '提示词已创建',
       )
     } catch (error) {
       toast.error((error as Error).message)
@@ -160,6 +158,49 @@ export default function PromptLibraryModal({
       setContent('')
       await loadList()
       toast.success('提示词已删除')
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function regenerate() {
+    if (!selected) return
+    if (!name.trim()) {
+      toast.warning('请填写提示词名称')
+      return
+    }
+    const fieldList = normalizedFields()
+    if (!fieldList.length) {
+      toast.warning('请至少填写一个关联字段')
+      return
+    }
+    setBusy(true)
+    setConfirmingDelete(false)
+    try {
+      const detail = await api.post<PromptLibraryDetail>(
+        `/api/prompt-library/${selected.id}/regenerate`,
+        {
+          name: name.trim(),
+          related_fields: fieldList,
+          remark: remark.trim(),
+        },
+      )
+      setSelected(detail)
+      setName(detail.name)
+      setRemark(detail.remark)
+      setFields(
+        detail.related_fields.length
+          ? detail.related_fields.map((field) => ({
+              name: field.name,
+              requirement: field.requirement ?? '',
+            }))
+          : [{ name: '', requirement: '' }],
+      )
+      setContent(detail.prompt_content)
+      await loadList()
+      toast.success('提示词已重新生成并保存')
     } catch (error) {
       toast.error((error as Error).message)
     } finally {
@@ -375,9 +416,9 @@ export default function PromptLibraryModal({
                       type="button"
                       className="btn ghost"
                       disabled={busy}
-                      onClick={() => void save('copied')}
+                      onClick={() => void regenerate()}
                     >
-                      另存为
+                      <RefreshCw size={14} /> 重新生成
                     </button>
                   )}
                   <button type="button" className="btn primary" disabled={busy}>

@@ -13,6 +13,7 @@ from ..services.file_extract import (
     get_contract_trace,
     get_prompt_detail,
     list_prompt_library,
+    regenerate_prompt,
     run_contract_extract,
     update_prompt,
 )
@@ -34,6 +35,12 @@ class PromptUpdateRequest(BaseModel):
     related_fields: list[dict] = Field(default_factory=list)
     remark: str = Field(default="", max_length=2000)
     prompt_content: str = Field(min_length=1, max_length=30000)
+
+
+class PromptRegenerateRequest(BaseModel):
+    name: str = Field(min_length=1, max_length=128)
+    related_fields: list[dict] = Field(default_factory=list)
+    remark: str = Field(default="", max_length=2000)
 
 
 @router.post("/api/file-extract")
@@ -103,6 +110,27 @@ async def prompt_library_create(
             prompt_content=body.prompt_content,
             source_type=body.source_type,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/api/prompt-library/{prompt_id}/regenerate")
+async def prompt_library_regenerate(
+    prompt_id: int,
+    body: PromptRegenerateRequest,
+    user: dict = Depends(get_current_user),
+) -> dict:
+    try:
+        return await regenerate_prompt(
+            user["id"],
+            prompt_id,
+            name=body.name,
+            related_fields=body.related_fields,
+            remark=body.remark,
+            model_config=get_user_model_config(user["id"]),
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
