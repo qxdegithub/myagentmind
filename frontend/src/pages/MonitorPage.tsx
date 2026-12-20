@@ -14,6 +14,7 @@ const featureNames: Record<string, string> = {
   chat: '对话助手',
   qx: 'QX客服',
   knowledge: '个人知识库',
+  'file-extract': '文件提取',
   'price-compare': '比价助手',
   'price-main': '比价主 Agent',
   'price-chat': '比价聊天 Agent',

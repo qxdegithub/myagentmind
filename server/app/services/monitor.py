@@ -11,6 +11,7 @@ from ..database import connect, transaction
 FEATURE_NAMES = {
     "chat": "对话助手",
     "knowledge": "个人知识库",
+    "file-extract": "文件提取",
     "qx": "QX客服",
     "price-compare": "比价助手",
     "price-main": "比价主 Agent",

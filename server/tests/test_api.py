@@ -22,6 +22,7 @@ from app.database import connect, init_database, transaction
 from app.main import app
 from app.routes import auth as auth_routes
 from app.services import embeddings as embedding_service
+from app.services import file_extract as file_extract_service
 from app.services import knowledge_copilot as knowledge_service
 from app.services import price_compare as price_service
 from app.services import qx_bridge as qx_bridge_service
@@ -2583,4 +2584,81 @@ def test_contract_extract_tracks_files_prompts_and_trace_permissions(
     }
     assert manual_id not in remaining_ids
 
+
+def test_file_extract_records_model_calls_in_monitor(
+    client: TestClient,
+    monkeypatch,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    completions = [
+        Completion(
+            content="只输出 JSON，提取姓名。",
+            input_tokens=100,
+            output_tokens=20,
+            latency_ms=120,
+        ),
+        Completion(
+            content='{"姓名":"星海科技有限公司"}',
+            input_tokens=80,
+            output_tokens=12,
+            latency_ms=95,
+        ),
+    ]
+
+    async def fake_complete(*_args, **_kwargs):
+        return completions.pop(0)
+
+    monkeypatch.setattr(
+        file_extract_service,
+        "model_connection",
+        lambda _config: object(),
+    )
+    monkeypatch.setattr(file_extract_service, "complete", fake_complete)
+
+    response = client.post(
+        "/api/file-extract",
+        headers=headers,
+        data={
+            "doc_type": "个人信息",
+            "fields": json.dumps([{"name": "姓名"}], ensure_ascii=False),
+        },
+        files={"file": ("profile.docx", make_contract_docx())},
+    )
+    assert response.status_code == 200
+    trace_id = response.json()["trace_id"]
+
+    stats = client.get("/api/monitor/stats", headers=headers).json()
+    file_feature = next(
+        item for item in stats["byFeature"] if item["feature"] == "file-extract"
+    )
+    assert file_feature["label"] == "文件提取"
+    assert file_feature["calls"] == 2
+    assert file_feature["tokens"] == 212
+
+    recent = [
+        item for item in stats["recentCalls"] if item["feature"] == "file-extract"
+    ]
+    assert len(recent) == 2
+    assert [item["inputT"] for item in reversed(recent)] == [100, 80]
+    assert [item["outputT"] for item in reversed(recent)] == [20, 12]
+    assert [item["latencyMs"] for item in reversed(recent)] == [120, 95]
+
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT trace_id, input_tokens, output_tokens, latency_ms
+            FROM model_usage_calls
+            WHERE user_id = ? AND feature = 'file-extract'
+            ORDER BY id ASC
+            """,
+            (account["user"]["id"],),
+        ).fetchall()
+    assert [row["trace_id"] for row in rows] == [
+        f"{trace_id}:prompt",
+        f"{trace_id}:extract",
+    ]
+    assert [row["input_tokens"] for row in rows] == [100, 80]
+    assert [row["output_tokens"] for row in rows] == [20, 12]
+    assert [row["latency_ms"] for row in rows] == [120, 95]
 

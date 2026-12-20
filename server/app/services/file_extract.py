@@ -18,6 +18,7 @@ from pypdf import PdfReader
 
 from ..ai import complete, model_connection
 from ..database import connect, transaction
+from .monitor import record_call
 
 
 PROMPT_SOURCE_TYPES = {"manual", "copied"}
@@ -370,13 +371,22 @@ async def generate_extraction_prompt(
     doc_type: str,
     fields: list[dict],
     model_config: dict,
+    user_id: str | None = None,
+    trace_id: str | None = None,
 ) -> str:
     clean_type = doc_type.strip()
     if not clean_type:
         raise ValueError("文件类型不能为空")
     normalized = normalize_fields(fields, required=True)
     if not model_connection(model_config):
-        return _local_prompt(clean_type, normalized)
+        content = _local_prompt(clean_type, normalized)
+        if user_id:
+            record_call(
+                user_id=user_id,
+                feature="file-extract",
+                trace_id=f"{trace_id}:prompt" if trace_id else None,
+            )
+        return content
     payload = {"doc_type": clean_type, "field_list": normalized}
     result = await complete(
         [
@@ -386,6 +396,16 @@ async def generate_extraction_prompt(
         temperature=0.1,
         model_config=model_config,
     )
+    if user_id:
+        used_model = not result.fallback
+        record_call(
+            user_id=user_id,
+            feature="file-extract",
+            input_tokens=result.input_tokens if used_model else 0,
+            output_tokens=result.output_tokens if used_model else 0,
+            latency_ms=result.latency_ms,
+            trace_id=f"{trace_id}:prompt" if trace_id else None,
+        )
     content = result.content.strip()
     if not content:
         raise ValueError("提示词生成结果为空")
@@ -513,6 +533,8 @@ async def extract_contract_fields(
     prompt_content: str,
     fields: list[dict],
     model_config: dict,
+    user_id: str | None = None,
+    trace_id: str | None = None,
 ) -> tuple[str, dict]:
     if not model_connection(model_config):
         result = {
@@ -524,6 +546,12 @@ async def extract_contract_fields(
             for field in fields
         }
         raw = json.dumps(result, ensure_ascii=False)
+        if user_id:
+            record_call(
+                user_id=user_id,
+                feature="file-extract",
+                trace_id=f"{trace_id}:extract" if trace_id else None,
+            )
         return raw, result
     completion = await complete(
         [
@@ -533,6 +561,16 @@ async def extract_contract_fields(
         temperature=0,
         model_config=model_config,
     )
+    if user_id:
+        used_model = not completion.fallback
+        record_call(
+            user_id=user_id,
+            feature="file-extract",
+            input_tokens=completion.input_tokens if used_model else 0,
+            output_tokens=completion.output_tokens if used_model else 0,
+            latency_ms=completion.latency_ms,
+            trace_id=f"{trace_id}:extract" if trace_id else None,
+        )
     raw = completion.content.strip()
     return raw, _strict_json(raw)
 
@@ -597,6 +635,8 @@ async def run_contract_extract(
                 doc_type=clean_doc_type,
                 fields=normalized_fields,
                 model_config=model_config,
+                user_id=user_id,
+                trace_id=trace_id,
             )
         except Exception as exc:
             add_contract_log(
@@ -653,6 +693,8 @@ async def run_contract_extract(
             prompt_content=prompt_content,
             fields=related_fields,
             model_config=model_config,
+            user_id=user_id,
+            trace_id=trace_id,
         )
         add_contract_log(
             trace_id=trace_id,
