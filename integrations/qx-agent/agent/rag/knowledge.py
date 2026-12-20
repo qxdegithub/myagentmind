@@ -1,4 +1,4 @@
-"""课程内置知识片段。总演习把售后、发票、活动和会员规则集中成可引用 Citation。"""
+"""QX 客服内置知识片段，将售后、发票、活动和会员规则组织为 Citation。"""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def invoice_faq_result(session_id: str) -> KnowledgePathResult:
 
 
 def promotion_policy_result(session_id: str, user_message: str) -> KnowledgePathResult:
-    """活动和会员券问题先过证据门，再用课程版 reranker 决定最终引用顺序。"""
+    """活动和会员券问题先过证据门，再用轻量 reranker 决定最终引用顺序。"""
     normalized = user_message.replace(" ", "").lower()
     if any(term in normalized for term in ("隐藏券", "火星会员", "不存在的活动", "未知活动", "未发布")):
         candidates: list[tuple[Citation, float, list[str]]] = []
@@ -208,9 +208,9 @@ def _rerank_promotion_candidates(
     *,
     remote_rerank_applied: bool = False,
 ) -> list[tuple[Citation, float, list[str]]]:
-    """课程版轻量 reranker：在候选池里按当前问题的业务约束重新排序。
+    """轻量 reranker：在候选池里按当前问题的业务约束重新排序。
 
-    这里刻意不调用外部商业模型，避免第 41 课总演习依赖网络；但保留 reranker 的核心闭环：
+    这里不调用外部商业模型，避免离线运行依赖网络；同时保留 reranker 的核心闭环：
     初召回候选、按问题重排、citation 跟随最终排序。
     """
     if remote_rerank_applied:
@@ -235,13 +235,13 @@ def _rerank_promotion_candidates(
 
 
 def _build_rerank_debug(reranked: list[tuple[Citation, float, list[str]]]) -> dict[str, Any]:
-    """把 rerank 结果压成公开调试状态，方便第 41 课观察最终闭环。"""
+    """把 rerank 结果压成公开调试状态，便于观察最终排序。"""
     policy_ids = [citation.metadata.get("policy_id") for citation, _score, _reasons in reranked if citation.metadata]
     return {
         "mode": (
             "remote_reranker"
             if any("rerank模型" in reasons for _citation, _score, reasons in reranked)
-            else "lesson41_lightweight"
+            else "local_lightweight"
         ),
         "policy_ids": policy_ids,
         "scores": {citation.metadata.get("policy_id"): score for citation, score, _reasons in reranked if citation.metadata},

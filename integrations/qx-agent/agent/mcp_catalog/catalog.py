@@ -1,4 +1,4 @@
-"""恢复第 24 课的 MCP 工具、Resource 与 Prompt 观察契约。"""
+"""MCP 工具、Resource 与 Prompt 的标准化目录契约。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ from typing import Any
 
 
 class MCPCatalog:
-    """目录负责标准化能力来源，执行仍由第 41 课 Tool/Workflow 链路治理。"""
+    """目录负责标准化能力来源，执行仍由 QX Tool/Workflow 链路治理。"""
 
     def __init__(self) -> None:
         self.tools = {

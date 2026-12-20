@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterator
 
@@ -10,7 +12,7 @@ from .config import settings
 
 
 def database_path() -> Path:
-    target = settings.resolved_data_dir / "workmind.db"
+    target = settings.resolved_database_path
     target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     return target
 
@@ -32,6 +34,88 @@ def init_database() -> None:
     with connect() as connection:
         connection.executescript(
             """
+            CREATE TABLE IF NOT EXISTS app_users (
+                user_id TEXT PRIMARY KEY,
+                email TEXT NOT NULL UNIQUE,
+                name TEXT NOT NULL,
+                password_salt TEXT NOT NULL,
+                password_hash TEXT NOT NULL,
+                password_iterations INTEGER NOT NULL,
+                model_config TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_app_users_email
+            ON app_users (email);
+
+            CREATE TABLE IF NOT EXISTS auth_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_auth_tokens_user
+            ON auth_tokens (user_id);
+
+            CREATE TABLE IF NOT EXISTS model_usage_calls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                feature TEXT NOT NULL,
+                input_tokens INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0,
+                cost_usd REAL NOT NULL DEFAULT 0,
+                cost_cny REAL NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                from_cache INTEGER NOT NULL DEFAULT 0,
+                trace_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_model_usage_user_created
+            ON model_usage_calls (user_id, created_at DESC, id DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_model_usage_trace
+            ON model_usage_calls (user_id, trace_id);
+
+            CREATE TABLE IF NOT EXISTS user_budgets (
+                user_id TEXT PRIMARY KEY,
+                daily_budget REAL NOT NULL DEFAULT 50,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS legacy_chat_sessions (
+                user_id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                history TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (user_id, session_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_profiles (
+                user_id TEXT PRIMARY KEY,
+                profile TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS response_cache (
+                cache_key TEXT PRIMARY KEY,
+                user_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                tokens INTEGER NOT NULL DEFAULT 0,
+                metadata TEXT NOT NULL DEFAULT '{}',
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_response_cache_user_created
+            ON response_cache (user_id, created_at DESC);
+
+            CREATE TABLE IF NOT EXISTS storage_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TEXT NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS persona_accounts (
                 user_id TEXT PRIMARY KEY,
                 initialized_at TEXT NOT NULL
@@ -339,6 +423,7 @@ def init_database() -> None:
                 related_fields TEXT NOT NULL DEFAULT '[]',
                 remark TEXT NOT NULL DEFAULT '',
                 source_type TEXT NOT NULL DEFAULT 'manual',
+                prompt_content TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
                 is_deleted INTEGER NOT NULL DEFAULT 0
@@ -401,6 +486,15 @@ def init_database() -> None:
                 "ALTER TABLE goods_audit_task ADD COLUMN trace_id "
                 "TEXT NOT NULL DEFAULT ''"
             )
+        prompt_columns = {
+            row["name"]
+            for row in connection.execute("PRAGMA table_info(user_prompt_library)")
+        }
+        if "prompt_content" not in prompt_columns:
+            connection.execute(
+                "ALTER TABLE user_prompt_library ADD COLUMN prompt_content "
+                "TEXT NOT NULL DEFAULT ''"
+            )
         old_file_log = connection.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'contract_extract_log'"
         ).fetchone()
@@ -418,7 +512,266 @@ def init_database() -> None:
                 """
             )
             connection.execute("DROP TABLE contract_extract_log")
+    _migrate_legacy_storage()
     os.chmod(database_path(), 0o600)
+
+
+def _legacy_json(name: str) -> dict:
+    path = settings.resolved_data_dir / name
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"旧数据文件迁移失败：{path}") from exc
+    return value if isinstance(value, dict) else {}
+
+
+def _migration_applied(connection: sqlite3.Connection, name: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM storage_migrations WHERE name = ?",
+            (name,),
+        ).fetchone()
+        is not None
+    )
+
+
+def _mark_migration(connection: sqlite3.Connection, name: str) -> None:
+    connection.execute(
+        "INSERT OR IGNORE INTO storage_migrations (name, applied_at) VALUES (?, ?)",
+        (name, datetime.now(timezone.utc).isoformat()),
+    )
+
+
+def _migrate_users(connection: sqlite3.Connection) -> None:
+    for user_id, user in _legacy_json("users.json").items():
+        if not isinstance(user, dict):
+            continue
+        password = user.get("password") if isinstance(user.get("password"), dict) else {}
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO app_users (
+                user_id, email, name, password_salt, password_hash,
+                password_iterations, model_config, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(user.get("id") or user_id),
+                str(user.get("email") or "").strip().lower(),
+                str(user.get("name") or "用户"),
+                str(password.get("salt") or ""),
+                str(password.get("hash") or ""),
+                int(password.get("iterations") or 390_000),
+                json.dumps(user.get("modelConfig") or {}, ensure_ascii=False),
+                str(user.get("createdAt") or datetime.now(timezone.utc).isoformat()),
+                str(user.get("updatedAt") or datetime.now(timezone.utc).isoformat()),
+            ),
+        )
+
+
+def _migrate_auth_tokens(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("auth_tokens.json")
+    for token_hash, item in (payload.get("tokens") or {}).items():
+        if not isinstance(item, dict) or not item.get("userId"):
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO auth_tokens (
+                token_hash, user_id, created_at, expires_at
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (
+                token_hash,
+                str(item["userId"]),
+                float(item.get("createdAt") or 0),
+                float(item.get("expiresAt") or 0),
+            ),
+        )
+
+
+def _migrate_monitor(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("monitor.json")
+    for user_id, record in (payload.get("users") or {}).items():
+        if not isinstance(record, dict):
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO user_budgets (
+                user_id, daily_budget, updated_at
+            ) VALUES (?, ?, ?)
+            """,
+            (
+                str(user_id),
+                float(record.get("dailyBudget", 50)),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
+        for call in record.get("calls") or []:
+            if not isinstance(call, dict) or not call.get("time"):
+                continue
+            connection.execute(
+                """
+                INSERT INTO model_usage_calls (
+                    user_id, feature, input_tokens, output_tokens,
+                    cost_usd, cost_cny, latency_ms, from_cache,
+                    trace_id, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(user_id),
+                    str(call.get("feature") or "chat"),
+                    int(call.get("inputT") or 0),
+                    int(call.get("outputT") or 0),
+                    float(call.get("costUSD") or 0),
+                    float(call.get("costCNY") or 0),
+                    int(call.get("latencyMs") or 0),
+                    int(bool(call.get("fromCache"))),
+                    str(call["traceId"]) if call.get("traceId") else None,
+                    str(call["time"]),
+                ),
+            )
+
+
+def _migrate_chat_sessions(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("sessions.json")
+    now = datetime.now(timezone.utc).isoformat()
+    for user_id, sessions in payload.items():
+        if not isinstance(sessions, dict):
+            continue
+        for session_id, history in sessions.items():
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO legacy_chat_sessions (
+                    user_id, session_id, history, updated_at
+                ) VALUES (?, ?, ?, ?)
+                """,
+                (
+                    str(user_id),
+                    str(session_id),
+                    json.dumps(history or [], ensure_ascii=False),
+                    now,
+                ),
+            )
+
+
+def _migrate_profiles(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("profiles.json")
+    now = datetime.now(timezone.utc).isoformat()
+    for user_id, profile in payload.items():
+        if not isinstance(profile, dict):
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO user_profiles (
+                user_id, profile, updated_at
+            ) VALUES (?, ?, ?)
+            """,
+            (str(user_id), json.dumps(profile, ensure_ascii=False), now),
+        )
+
+
+def _migrate_cache(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("cache.json")
+    for cache_key, entry in (payload.get("entries") or {}).items():
+        if not isinstance(entry, dict) or not entry.get("userId"):
+            continue
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO response_cache (
+                cache_key, user_id, content, tokens, metadata, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                str(cache_key),
+                str(entry["userId"]),
+                str(entry.get("content") or ""),
+                int(entry.get("tokens") or 0),
+                json.dumps(entry.get("metadata") or {}, ensure_ascii=False),
+                float(entry.get("ts") or 0),
+            ),
+        )
+
+
+def _migrate_personas(connection: sqlite3.Connection) -> None:
+    payload = _legacy_json("personas.json")
+    now = datetime.now(timezone.utc).isoformat()
+    for user_id, personas in payload.items():
+        if not isinstance(personas, dict):
+            continue
+        for persona_id, item in personas.items():
+            if not isinstance(item, dict) or persona_id in {"general", "tech"}:
+                continue
+            connection.execute(
+                """
+                INSERT OR IGNORE INTO personas (
+                    user_id, persona_id, name, icon, description,
+                    system_prompt, is_default, sort_order, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+                """,
+                (
+                    str(user_id),
+                    str(persona_id),
+                    str(item.get("label") or "自定义人设")[:20],
+                    str(item.get("icon") or "✨")[:8],
+                    str(item.get("desc") or "")[:80],
+                    str(item.get("prompt") or "")[:4000],
+                    int(item.get("sortOrder") or 2),
+                    now,
+                    now,
+                ),
+            )
+
+
+def _migrate_prompt_files(connection: sqlite3.Connection) -> None:
+    root = settings.resolved_data_dir / "prompt-library"
+    if not root.exists():
+        return
+    for user_dir in root.iterdir():
+        if not user_dir.is_dir():
+            continue
+        for path in user_dir.glob("prompt-*.txt"):
+            try:
+                prompt_id = int(path.stem.removeprefix("prompt-"))
+                content = path.read_text(encoding="utf-8").strip()
+            except (ValueError, OSError):
+                continue
+            if not content:
+                continue
+            connection.execute(
+                """
+                UPDATE user_prompt_library
+                SET prompt_content = ?
+                WHERE id = ? AND user_id = ? AND prompt_content = ''
+                """,
+                (content, prompt_id, user_dir.name),
+            )
+
+
+def _migrate_legacy_storage() -> None:
+    migrations = (
+        ("legacy_users_json", _migrate_users),
+        ("legacy_auth_tokens_json", _migrate_auth_tokens),
+        ("legacy_monitor_json", _migrate_monitor),
+        ("legacy_sessions_json", _migrate_chat_sessions),
+        ("legacy_profiles_json", _migrate_profiles),
+        ("legacy_cache_json", _migrate_cache),
+        ("legacy_personas_json", _migrate_personas),
+        ("legacy_prompt_files", _migrate_prompt_files),
+    )
+    with connect() as connection:
+        for name, migrate in migrations:
+            if _migration_applied(connection, name):
+                continue
+            connection.execute("BEGIN IMMEDIATE")
+            try:
+                if not _migration_applied(connection, name):
+                    migrate(connection)
+                    _mark_migration(connection, name)
+                connection.execute("COMMIT")
+            except Exception:
+                connection.execute("ROLLBACK")
+                raise
 
 
 @contextmanager

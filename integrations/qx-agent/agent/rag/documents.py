@@ -1,4 +1,4 @@
-"""读取第 41 课真实知识文件，并转换成公开 Citation 契约。"""
+"""读取 QX 客服知识文件，并转换成公开 Citation 契约。"""
 
 from __future__ import annotations
 

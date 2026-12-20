@@ -2,11 +2,10 @@ from __future__ import annotations
 
 import math
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
-from ..storage import monitor_file
-from ..database import connect
+from ..database import connect, transaction
 
 
 FEATURE_NAMES = {
@@ -35,28 +34,44 @@ def record_call(
     cost_usd = (input_tokens / 1_000_000 * 0.27) + (
         output_tokens / 1_000_000 * 1.10
     )
-    entry = {
-        "time": datetime.now().astimezone().isoformat(),
-        "feature": feature,
-        "inputT": int(input_tokens),
-        "outputT": int(output_tokens),
-        "costUSD": cost_usd,
-        "costCNY": cost_usd * 7.2,
-        "latencyMs": int(latency_ms),
-        "fromCache": bool(from_cache),
-        "traceId": trace_id,
-    }
-
-    def mutate(data: dict) -> None:
-        users = data.setdefault("users", {})
-        record = users.setdefault(
-            user_id,
-            {"calls": [], "dailyBudget": 50},
+    cost_cny = cost_usd * 7.2
+    created_at = datetime.now().astimezone().isoformat()
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO model_usage_calls (
+                user_id, feature, input_tokens, output_tokens,
+                cost_usd, cost_cny, latency_ms, from_cache,
+                trace_id, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                feature,
+                int(input_tokens),
+                int(output_tokens),
+                cost_usd,
+                cost_cny,
+                int(latency_ms),
+                int(bool(from_cache)),
+                trace_id,
+                created_at,
+            ),
         )
-        record.setdefault("calls", []).append(entry)
-        record["calls"] = record["calls"][-500:]
-
-    monitor_file.update(mutate)
+        connection.execute(
+            """
+            DELETE FROM model_usage_calls
+            WHERE user_id = ?
+              AND id NOT IN (
+                  SELECT id
+                  FROM model_usage_calls
+                  WHERE user_id = ?
+                  ORDER BY id DESC
+                  LIMIT 500
+              )
+            """,
+            (user_id, user_id),
+        )
 
 
 def _percentile(values: List[int], percentile: int) -> int:
@@ -68,16 +83,39 @@ def _percentile(values: List[int], percentile: int) -> int:
 
 
 def _parse_time(value: str) -> datetime:
-    return datetime.fromisoformat(value)
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _call_from_row(row: Any) -> dict:
+    return {
+        "time": row["created_at"],
+        "feature": row["feature"],
+        "inputT": int(row["input_tokens"]),
+        "outputT": int(row["output_tokens"]),
+        "costUSD": float(row["cost_usd"]),
+        "costCNY": float(row["cost_cny"]),
+        "latencyMs": int(row["latency_ms"]),
+        "fromCache": bool(row["from_cache"]),
+        "traceId": row["trace_id"],
+    }
 
 
 def get_stats(user_id: str) -> Dict[str, Any]:
-    data = monitor_file.snapshot()
-    record = data.get("users", {}).get(
-        user_id,
-        {"calls": [], "dailyBudget": 50},
-    )
-    calls = record.get("calls", [])
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT *
+            FROM model_usage_calls
+            WHERE user_id = ?
+            ORDER BY created_at ASC, id ASC
+            """,
+            (user_id,),
+        ).fetchall()
+        budget_row = connection.execute(
+            "SELECT daily_budget FROM user_budgets WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    calls = [_call_from_row(row) for row in rows]
     now = datetime.now().astimezone()
     today_start = now.replace(hour=0, minute=0, second=0, microsecond=0)
     today_calls = [
@@ -147,7 +185,7 @@ def get_stats(user_id: str) -> Dict[str, Any]:
             }
         )
 
-    daily_budget = float(record.get("dailyBudget", 50))
+    daily_budget = float(budget_row["daily_budget"]) if budget_row else 50.0
     return {
         "overview": {
             "totalCallsToday": total_calls,
@@ -185,15 +223,21 @@ def get_stats(user_id: str) -> Dict[str, Any]:
 
 
 def update_budget(user_id: str, daily_budget: float) -> None:
-    def mutate(data: dict) -> None:
-        users = data.setdefault("users", {})
-        record = users.setdefault(
-            user_id,
-            {"calls": [], "dailyBudget": 50},
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_budgets (user_id, daily_budget, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                daily_budget = excluded.daily_budget,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                float(daily_budget),
+                datetime.now(timezone.utc).isoformat(),
+            ),
         )
-        record["dailyBudget"] = daily_budget
-
-    monitor_file.update(mutate)
 
 
 def backfill_qx_calls_from_traces() -> int:
@@ -208,13 +252,16 @@ def backfill_qx_calls_from_traces() -> int:
             ORDER BY r.created_at ASC
             """
         ).fetchall()
-    snapshot = monitor_file.read()
-    existing = {
-        call.get("traceId")
-        for record in snapshot.get("users", {}).values()
-        for call in record.get("calls", [])
-        if call.get("traceId")
-    }
+        existing = {
+            str(row["trace_id"])
+            for row in connection.execute(
+                """
+                SELECT DISTINCT trace_id
+                FROM model_usage_calls
+                WHERE feature = 'qx' AND trace_id IS NOT NULL
+                """
+            ).fetchall()
+        }
     inserted = 0
     for row in rows:
         trace_id = row["trace_id"]

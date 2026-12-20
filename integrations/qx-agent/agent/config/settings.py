@@ -1,4 +1,4 @@
-"""课程快照配置层，集中处理能力清单、cases 路径和共享 course.env。"""
+"""QX 客服 Agent 配置层，集中处理能力清单、评测用例和运行环境。"""
 
 from __future__ import annotations
 
@@ -10,10 +10,11 @@ from typing import Any
 
 CAPABILITIES_PATH = Path(__file__).resolve().parents[1] / "agent_capabilities.json"
 CASES_PATH = Path(__file__).resolve().parents[1] / "cases.yml"
-# 提炼后的项目根目录为 course.env 所在位置（agent/ 的上一级）
-DEFAULT_COURSE_ENV_PATH = Path(__file__).resolve().parents[2] / "course.env"
+# 可选环境文件位于 QX Agent 项目根目录（agent/ 的上一级）
+DEFAULT_QX_ENV_PATH = Path(__file__).resolve().parents[2] / "qx.env"
 DEFAULT_ECOMMERCE_BASE_URL = "http://127.0.0.1:8081"
 TRACE_SCHEMA_VERSION = "trace_event_v1"
+QX_AGENT_VERSION = "qx-customer-service-v1"
 RUNTIME_MODEL_CONFIG: ContextVar[dict[str, Any]] = ContextVar(
     "qx_runtime_model_config",
     default={},
@@ -124,7 +125,7 @@ def openai_api_key() -> str:
 
 
 def api_key_is_missing(api_key: str | None) -> bool:
-    """判断课程环境里的模型 Key 是否仍是空值或占位值。"""
+    """判断模型 Key 是否仍是空值或占位值。"""
     if not api_key:
         return True
     normalized = api_key.strip()
@@ -140,14 +141,14 @@ def api_key_is_missing(api_key: str | None) -> bool:
     }
 
 def load_agent_capabilities() -> dict[str, Any]:
-    """读取当前课程能力清单，让前端和文档知道第 41 课是综合演练版。"""
+    """读取当前 QX 客服 Agent 能力清单。"""
     with CAPABILITIES_PATH.open(encoding="utf-8") as file:
         return json.load(file)
 
 
-def load_course_env() -> Path | None:
-    """加载发布包根目录的 course.env，使总演习后端能复用共享运行配置。"""
-    env_path = Path(os.getenv("AGENT_COURSE_ENV", str(DEFAULT_COURSE_ENV_PATH))).expanduser()
+def load_qx_env() -> Path | None:
+    """加载 QX Agent 根目录可选环境文件，供本地运行和部署复用配置。"""
+    env_path = Path(os.getenv("QX_ENV_FILE", str(DEFAULT_QX_ENV_PATH))).expanduser()
     if not env_path.exists():
         return None
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -165,7 +166,7 @@ def ecommerce_base_url() -> str:
 
 
 def openai_base_url() -> str:
-    """返回 OpenAI 兼容模型服务地址，课程最终版通过真实大模型生成客服话术。"""
+    """返回 OpenAI 兼容模型服务地址。"""
     config = RUNTIME_MODEL_CONFIG.get()
     if config and config.get("base_url"):
         return str(config["base_url"]).rstrip("/")

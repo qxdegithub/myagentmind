@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from agents.customer_service_agent import Lesson41Agent
+from agents.customer_service_agent import CustomerServiceAgent
 from api.schemas import *
 from config.settings import (
     CASES_PATH,
@@ -24,7 +24,7 @@ from feedback.attribution import FailureAttributor, build_backfilled_case
 from observability.trace import trace_store
 from state.session_state import BACKFILLED_CASES, FEEDBACK_RECORDS
 
-agent = Lesson41Agent()
+agent = CustomerServiceAgent()
 eval_runner = EvalRunner(agent, CASES_PATH)
 eval_runner.backfilled_cases = BACKFILLED_CASES
 failure_attributor = FailureAttributor()
@@ -40,19 +40,19 @@ app.add_middleware(
 
 @app.get("/health")
 def health() -> dict[str, str]:
-    """提供课程快照健康检查。"""
-    return {"status": "ok", "lesson": "41"}
+    """提供 QX 客服 Agent 健康检查。"""
+    return {"status": "ok", "service": "qx-customer-service"}
 
 
 @app.get("/capabilities")
 def capabilities() -> dict[str, Any]:
-    """返回当前课程能力清单。"""
+    """返回当前 QX 客服 Agent 能力清单。"""
     return load_agent_capabilities()
 
 
 @app.post("/chat", response_model=ChatResponse)
 def chat(request: ChatRequest) -> ChatResponse:
-    """处理一次总演习聊天请求。"""
+    """处理一次 QX 客服聊天请求。"""
     model_token = set_runtime_model_config(
         request.runtime_model.model_dump() if request.runtime_model else None
     )
@@ -84,7 +84,7 @@ def session_trace(session_id: str, trace_id: str | None = None) -> list[TraceEve
 
 @app.post("/eval/run", response_model=EvalRunResponse)
 def run_eval(request: EvalRunRequest) -> EvalRunResponse:
-    """运行第 41 课大促总演习回归评测。"""
+    """运行 QX 客服固定用例回归评测。"""
     return eval_runner.run(case_id=request.case_id)
 
 

@@ -13,6 +13,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
+from .auth import list_user_ids
 from .config import settings
 from .database import init_database
 from .routes import (
@@ -27,7 +28,6 @@ from .routes import (
 from .services.personas import ensure_user_personas
 from .services import milvus_store
 from .services.monitor import backfill_qx_calls_from_traces
-from .storage import users_file
 
 
 logging.basicConfig(
@@ -42,7 +42,7 @@ STARTED_AT = time.time()
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     settings.resolved_data_dir.mkdir(parents=True, exist_ok=True)
     init_database()
-    for user_id in users_file.read():
+    for user_id in list_user_ids():
         ensure_user_personas(user_id)
     milvus_store.sync_existing_chunks()
     backfill_qx_calls_from_traces()
@@ -155,7 +155,14 @@ async def health() -> dict:
         "uptime": int(time.time() - STARTED_AT),
         "version": settings.version,
         "stack": ["React", "FastAPI", "LangChain"],
-        "modules": ["chat", "knowledge", "file-extract", "price-compare", "monitor"],
+        "modules": [
+            "qx",
+            "price-compare",
+            "knowledge",
+            "file-extract",
+            "monitor",
+            "traces",
+        ],
         "model": "local-demo" if not settings.has_llm_key else settings.primary_model,
         "rag": milvus_store.status(),
     }

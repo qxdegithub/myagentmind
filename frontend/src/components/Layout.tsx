@@ -47,7 +47,7 @@ const pageMeta: Record<string, { title: string; desc: string; icon: LucideIcon }
   },
   '/monitor': {
     title: '用量与成本看板',
-    desc: 'Token、费用、缓存与响应延迟',
+    desc: 'Token、费用与响应延迟',
     icon: BarChart3,
   },
   '/traces': {

@@ -1,4 +1,4 @@
-"""第 41 课综合演练 Agent 编排层。它复用 Tool、RAG、Workflow、Trace、Eval 和成本治理能力。"""
+"""QX 客服 Agent 编排层，串联 Tool、RAG、Workflow、Trace、Eval 和成本治理。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 from typing import Any
 
 from api.schemas import *
-from config.settings import load_course_env
+from config.settings import QX_AGENT_VERSION, load_qx_env
 from context.builder import SESSION_MEMORIES, build_context, current_memory, update_memory
 from cost.governance import build_cost_summary
 from hooks.manager import HookManager
@@ -43,8 +43,8 @@ from tools.tool_runtime import get_order_detail, get_order_logistics, get_refund
 from workflows.after_sale_graph import RECEIVED_RETURN_GRAPH, REFUND_APPROVAL_GRAPH
 from workflows.resume import resume_from_checkpoint
 
-class Lesson41Agent:
-    """第十幕综合演练版：复用前面能力，服务大促总演习和项目答辩验证。"""
+class CustomerServiceAgent:
+    """QX 客服主 Agent：处理订单、物流、政策问答和售后审批链路。"""
 
     def __init__(self) -> None:
         self.route_model_client = RouteModelClient()
@@ -52,8 +52,8 @@ class Lesson41Agent:
         self.langchain_tool_runner = LangChainToolRunner()
 
     def chat(self, request: ChatRequest) -> ChatResponse:
-        """编排总演习聊天链路，串联 Tool、RAG、Workflow/HITL、降级、安全、Trace 和成本治理。"""
-        load_course_env()
+        """编排一次客服请求，串联 Tool、RAG、Workflow/HITL、降级、安全、Trace 和成本治理。"""
+        load_qx_env()
         MESSAGE_COUNT_BY_SESSION[request.session_id] = MESSAGE_COUNT_BY_SESSION.get(request.session_id, 0) + 1
         message_count = MESSAGE_COUNT_BY_SESSION[request.session_id]
         trace_id = trace_store.start_trace(
@@ -181,7 +181,7 @@ class Lesson41Agent:
             degraded = True
             degradation_reason = "business_tool_unavailable"
             degradation_source = (
-                "explicit_course_fault_injection"
+                "explicit_fault_injection"
                 if "故障注入演示" in request.user_message
                 else "user_reported_service_failure"
             )
@@ -641,7 +641,7 @@ class Lesson41Agent:
         if (
             intent == "faq_query"
             and not cache_hit
-            and (model_answer.used_model or os.getenv("AGENT_COURSE_DISABLE_LLM") == "1")
+            and (model_answer.used_model or os.getenv("QX_DISABLE_LLM") == "1")
         ):
             # 在线缓存模型基于证据生成的最终话术；离线测试则缓存显式兜底话术。
             COMMON_HIT_CACHE["faq:invoice_issue"] = {
@@ -731,7 +731,7 @@ class Lesson41Agent:
             ],
             reasoning_content=reasoning_content,
             session_state={
-                "agent_version": "lesson-41-final-rehearsal",
+                "agent_version": QX_AGENT_VERSION,
                 "trace_id": trace_id,
                 "message_count": message_count,
                 "intent": intent,
@@ -812,7 +812,7 @@ class Lesson41Agent:
                 "degraded": degraded,
                 "cost_summary": cost_summary,
                 "trace": public_trace_summary(request.session_id),
-                "next_gap": "第十幕用同一阶段 Agent 做大促总演习，并把证据整理成项目答辩表达。",
+                "next_step": "持续通过固定用例回归工具、RAG、Workflow 和人工审批边界。",
             },
         )
 

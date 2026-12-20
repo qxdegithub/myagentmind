@@ -209,7 +209,7 @@ cases:
       - cost_recorded
     expected_session_state:
       - rag.hit_count=2
-      - rag.rerank_mode=lesson41_lightweight
+      - rag.rerank_mode=local_lightweight
 
   - case_id: low-confidence-transfer-boundary
     user_message: 这次大促有没有火星会员隐藏券？

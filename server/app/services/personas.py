@@ -5,7 +5,6 @@ import uuid
 from datetime import datetime, timezone
 
 from ..database import init_database, transaction
-from ..storage import personas_file
 
 
 DEFAULT_PERSONAS = (
@@ -53,7 +52,6 @@ def _to_persona(row: sqlite3.Row) -> dict:
 def ensure_user_personas(user_id: str) -> None:
     """Initialize an account once and preserve intentional deletions."""
     init_database()
-    legacy = personas_file.read().get(user_id, {})
     with transaction() as connection:
         initialized = connection.execute(
             "SELECT 1 FROM persona_accounts WHERE user_id = ?",
@@ -80,29 +78,6 @@ def ensure_user_personas(user_id: str) -> None:
                     item["system_prompt"],
                     item["is_default"],
                     item["sort_order"],
-                    now,
-                    now,
-                ),
-            )
-
-        for persona_id, item in legacy.items():
-            if persona_id in {"general", "tech"}:
-                continue
-            connection.execute(
-                """
-                INSERT OR IGNORE INTO personas (
-                    user_id, persona_id, name, icon, description, system_prompt,
-                    is_default, sort_order, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-                """,
-                (
-                    user_id,
-                    persona_id,
-                    str(item.get("label", "自定义人设"))[:20],
-                    str(item.get("icon", "✨"))[:8],
-                    str(item.get("desc", ""))[:80],
-                    str(item.get("prompt", ""))[:4000],
-                    int(item.get("sortOrder", 2)),
                     now,
                     now,
                 ),

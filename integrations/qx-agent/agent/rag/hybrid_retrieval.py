@@ -1,4 +1,4 @@
-"""第 41 课可离线运行的 LangChain Hybrid RAG、Query Rewrite 与索引缓存。"""
+"""可离线运行的 LangChain Hybrid RAG、Query Rewrite 与索引缓存。"""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ class OpenAICompatibleEmbeddings(Embeddings):
         return self.embed_documents([text])[0]
 
 
-def build_course_embeddings() -> tuple[Embeddings, str, str]:
+def build_hybrid_embeddings() -> tuple[Embeddings, str, str]:
     """Use the account embedding config when present; otherwise use local hash."""
     connection = runtime_embedding_connection()
     if connection["mode"] == "remote":
@@ -237,13 +237,13 @@ def _build_knowledge_index(force_local: bool = False) -> tuple[KnowledgeIndex, b
         embeddings: Embeddings = LocalTokenEmbeddings()
         embedding_mode = "local_hash_md5_128"
     else:
-        embeddings, embedding_mode, _profile = build_course_embeddings()
+        embeddings, embedding_mode, _profile = build_hybrid_embeddings()
     vector_store = InMemoryVectorStore(embeddings)
     vector_store.add_documents(chunks)
     fingerprint_parts.append(f"embedding:{embedding_mode}:{key}")
     fingerprint = hashlib.sha256("\n".join(fingerprint_parts).encode("utf-8")).hexdigest()[:12]
     index = KnowledgeIndex(
-        version=f"lesson41-idx-{fingerprint}",
+        version=f"hybrid-idx-{fingerprint}",
         vector_store=vector_store,
         documents=chunks,
         embedding_mode=embedding_mode,

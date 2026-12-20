@@ -33,6 +33,7 @@ class Settings:
         if item.strip()
     )
     data_dir: Path = Path(os.getenv("DATA_DIR", "./data"))
+    workmind_db_path: str = os.getenv("WORKMIND_DB_PATH", "").strip()
 
     deepseek_api_key: str = os.getenv("DEEPSEEK_API_KEY", "").strip()
     llm_base_url: str = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").strip()
@@ -63,6 +64,15 @@ class Settings:
     @property
     def resolved_data_dir(self) -> Path:
         path = self.data_dir
+        if not path.is_absolute():
+            path = BASE_DIR / path
+        return path.resolve()
+
+    @property
+    def resolved_database_path(self) -> Path:
+        if not self.workmind_db_path:
+            return self.resolved_data_dir / "workmind.db"
+        path = Path(self.workmind_db_path)
         if not path.is_absolute():
             path = BASE_DIR / path
         return path.resolve()

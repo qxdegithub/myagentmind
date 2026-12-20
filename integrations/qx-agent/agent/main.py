@@ -1,4 +1,4 @@
-"""第 41 课后端入口。"""
+"""QX 客服 Agent 服务入口。"""
 
 from __future__ import annotations
 

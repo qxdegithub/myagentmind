@@ -16,19 +16,19 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from agents.customer_service_agent import Lesson41Agent
+from agents.customer_service_agent import CustomerServiceAgent
 from api.schemas import *
 from observability.trace import trace_store
 
 class EvalRunner:
-    """课程型离线回归评测。
+    """QX 客服离线回归评测。
 
-    Eval 不读 hidden CoT，也不让测试伪造模型或工具结果；它只调用本课真实 Agent，
+    Eval 不读 hidden CoT，也不让测试伪造模型或工具结果；它只调用真实 Agent，
     再检查公开响应字段和 trace 事件是否满足固定 case 的结构化期望。
     """
 
-    def __init__(self, agent: Lesson41Agent, cases_path: Path) -> None:
-        """初始化本课服务对象，把可替换依赖固定在实例上，便于总演习和测试复用。"""
+    def __init__(self, agent: CustomerServiceAgent, cases_path: Path) -> None:
+        """初始化评测器，并固定被测 Agent 和用例路径。"""
         self.agent = agent
         self.cases_path = cases_path
         self.backfilled_cases: list[dict[str, Any]] = []
@@ -39,7 +39,7 @@ class EvalRunner:
         return [*payload["cases"], *self.backfilled_cases]
 
     def run(self, case_id: str | None = None) -> EvalRunResponse:
-        """运行大促总演习回归评测，用公开响应、工具、引用、Trace 和状态检查退化。"""
+        """运行固定用例回归评测，用公开响应、工具、引用、Trace 和状态检查回归。"""
         selected = [case for case in self.load_cases() if case_id in (None, case["case_id"])]
         results: list[EvalCaseResult] = []
         run_id = uuid4().hex[:8]
@@ -311,5 +311,5 @@ class EvalRunner:
             "failed_cases": failed_cases,
             "failure_categories": failure_categories,
             "checked_dimensions": ["answer", "tool_calls", "citations", "trace", "session_state", "workflow", "hitl_resume"],
-            "boundary": "规则化离线评测用于课程项目回归，不等同于线上监控、人工抽检或 LLM-as-judge 平台。",
+            "boundary": "规则化离线评测用于项目回归，不等同于线上监控、人工抽检或 LLM-as-judge 平台。",
         }

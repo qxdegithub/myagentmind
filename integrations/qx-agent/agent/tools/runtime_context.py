@@ -77,7 +77,7 @@ def as_order_list(value: Any) -> list[dict[str, Any]]:
 
 
 def order_no(order: dict[str, Any]) -> str:
-    """从不同字段命名中读取订单号，保护课程快照和业务 DTO 的边界。"""
+    """从不同字段命名中读取订单号，保护业务快照和 DTO 的边界。"""
     return str(order.get("orderNo") or order.get("order_id") or "").strip()
 
 

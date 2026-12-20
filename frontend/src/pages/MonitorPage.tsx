@@ -13,6 +13,13 @@ import type { MonitorStats } from '@/types'
 const featureNames: Record<string, string> = {
   chat: '对话助手',
   qx: 'QX客服',
+  knowledge: '个人知识库',
+  'price-compare': '比价助手',
+  'price-main': '比价主 Agent',
+  'price-chat': '比价聊天 Agent',
+  'price-route': '比价路由 Agent',
+  'price-query': '比价查库 Agent',
+  'price-report': '比价报告 Agent',
 }
 
 export default function MonitorPage() {
@@ -240,7 +247,7 @@ export default function MonitorPage() {
           <div className="chart-heading">
             <div>
               <h2>响应延迟</h2>
-              <p>非缓存 API 调用</p>
+              <p>模型 API 调用</p>
             </div>
             <Activity size={18} />
           </div>
@@ -294,7 +301,6 @@ export default function MonitorPage() {
                 <th>输出 Token</th>
                 <th>费用</th>
                 <th>延迟</th>
-                <th>来源</th>
               </tr>
             </thead>
             <tbody>
@@ -309,18 +315,13 @@ export default function MonitorPage() {
                     </td>
                     <td>{call.inputT}</td>
                     <td>{call.outputT}</td>
-                    <td>{call.fromCache ? '—' : `¥${call.costCNY}`}</td>
-                    <td>{call.fromCache ? '—' : `${call.latencyMs}ms`}</td>
-                    <td>
-                      <span className={`tag ${call.fromCache ? 'amber' : 'gray'}`}>
-                        {call.fromCache ? '缓存' : 'API'}
-                      </span>
-                    </td>
+                    <td>¥{call.costCNY}</td>
+                    <td>{call.latencyMs}ms</td>
                   </tr>
                 ))
               ) : (
                 <tr>
-                  <td colSpan={7} className="table-empty">
+                  <td colSpan={6} className="table-empty">
                     暂无调用记录
                   </td>
                 </tr>

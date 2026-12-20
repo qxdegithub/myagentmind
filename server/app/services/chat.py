@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import re
 import time
+from datetime import datetime, timezone
 from typing import Any, AsyncIterator, Dict, List
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from ..ai import stream_text
 from ..cache import cache
+from ..database import connect, transaction
 from ..sse import sse
-from ..storage import profiles_file, sessions_file
 from .personas import (
     create_persona as create_persona_record,
     delete_persona as delete_persona_record,
@@ -101,45 +103,129 @@ def delete_persona(user_id: str, persona_id: str) -> bool:
 
 
 def _history(user_id: str, session_id: str) -> List[dict]:
-    user_sessions = sessions_file.read().get(user_id, {})
-    return list(user_sessions.get(session_id, []))
+    with connect() as connection:
+        row = connection.execute(
+            """
+            SELECT history
+            FROM legacy_chat_sessions
+            WHERE user_id = ? AND session_id = ?
+            """,
+            (user_id, session_id),
+        ).fetchone()
+    if not row:
+        return []
+    try:
+        history = json.loads(row["history"])
+    except (TypeError, json.JSONDecodeError):
+        return []
+    return list(history) if isinstance(history, list) else []
 
 
 def _save_history(user_id: str, session_id: str, history: List[dict]) -> None:
-    def mutate(data: dict) -> None:
-        user_sessions = data.setdefault(user_id, {})
+    with transaction() as connection:
         if history:
-            user_sessions[session_id] = history[-20:]
+            connection.execute(
+                """
+                INSERT INTO legacy_chat_sessions (
+                    user_id, session_id, history, updated_at
+                ) VALUES (?, ?, ?, ?)
+                ON CONFLICT(user_id, session_id) DO UPDATE SET
+                    history = excluded.history,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    user_id,
+                    session_id,
+                    json.dumps(history[-20:], ensure_ascii=False),
+                    datetime.now(timezone.utc).isoformat(),
+                ),
+            )
         else:
-            user_sessions.pop(session_id, None)
-
-    sessions_file.update(mutate)
+            connection.execute(
+                """
+                DELETE FROM legacy_chat_sessions
+                WHERE user_id = ? AND session_id = ?
+                """,
+                (user_id, session_id),
+            )
 
 
 def clear_history(user_id: str, session_id: str) -> None:
-    def mutate(data: dict) -> None:
-        data.setdefault(user_id, {}).pop(session_id, None)
-
-    sessions_file.update(mutate)
+    with transaction() as connection:
+        connection.execute(
+            """
+            DELETE FROM legacy_chat_sessions
+            WHERE user_id = ? AND session_id = ?
+            """,
+            (user_id, session_id),
+        )
 
 
 def list_sessions(user_id: str) -> list[dict]:
-    user_sessions = sessions_file.read().get(user_id, {})
-    return [
-        {"id": key, "messageCount": len(value)}
-        for key, value in user_sessions.items()
-    ]
+    with connect() as connection:
+        rows = connection.execute(
+            """
+            SELECT session_id, history
+            FROM legacy_chat_sessions
+            WHERE user_id = ?
+            ORDER BY updated_at DESC
+            """,
+            (user_id,),
+        ).fetchall()
+    sessions = []
+    for row in rows:
+        try:
+            history = json.loads(row["history"])
+        except (TypeError, json.JSONDecodeError):
+            history = []
+        sessions.append(
+            {
+                "id": row["session_id"],
+                "messageCount": len(history) if isinstance(history, list) else 0,
+            }
+        )
+    return sessions
 
 
 def get_profile(user_id: str) -> dict:
-    return dict(profiles_file.read().get(user_id, {}))
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT profile FROM user_profiles WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    if not row:
+        return {}
+    try:
+        profile = json.loads(row["profile"])
+    except (TypeError, json.JSONDecodeError):
+        return {}
+    return dict(profile) if isinstance(profile, dict) else {}
 
 
 def clear_profile(user_id: str) -> None:
-    def mutate(data: dict) -> None:
-        data.pop(user_id, None)
+    with transaction() as connection:
+        connection.execute(
+            "DELETE FROM user_profiles WHERE user_id = ?",
+            (user_id,),
+        )
 
-    profiles_file.update(mutate)
+
+def _save_profile(user_id: str, profile: dict) -> None:
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_profiles (user_id, profile, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                profile = excluded.profile,
+                updated_at = excluded.updated_at
+            """,
+            (
+                user_id,
+                json.dumps(profile, ensure_ascii=False),
+                datetime.now(timezone.utc).isoformat(),
+            ),
+        )
 
 
 def update_profile(user_id: str, values: dict) -> dict:
@@ -182,11 +268,7 @@ def update_profile(user_id: str, values: dict) -> dict:
     updated["autoExtract"] = bool(values.get("autoExtract", True))
     updated["manualFields"] = sorted(manual_fields)
     updated["updatedAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-
-    def mutate(data: dict) -> None:
-        data[user_id] = updated
-
-    profiles_file.update(mutate)
+    _save_profile(user_id, updated)
     return updated
 
 
@@ -259,7 +341,7 @@ def _extract_profile(user_id: str, message: str) -> None:
     ):
         updated["prefersCode"] = True
     if updated != current:
-        profiles_file.update(lambda data: data.update({user_id: updated}))
+        _save_profile(user_id, updated)
 
 
 async def stream_chat(

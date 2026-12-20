@@ -1,14 +1,13 @@
 {
   "schema_version": "agent_capabilities_v1",
-  "lesson": {
-    "id": "lesson-41-final-rehearsal",
-    "number": 41,
-    "title": "大促前夜，QX客服 Agent 总演习｜全链路检查与项目总览",
-    "summary": "当前版本复用第九幕后的最终 Agent 能力，覆盖商品 Tool + RAG、订单与退款进度查询、退款/退货 Workflow、MCP 目录、Memory/Context 安全、HITL/Resume、Trace、Evaluation、成本治理和降级演练。"
+  "service": {
+    "id": "qx-customer-service-v1",
+    "title": "QX客服 Agent",
+    "summary": "覆盖商品 Tool + RAG、订单与退款进度查询、退款/退货 Workflow、MCP 目录、Memory/Context 安全、HITL/Resume、Trace、Evaluation、成本治理和降级处理。"
   },
   "agent": {
     "name": "QX客服 Agent",
-    "version": "lesson-41-final-rehearsal"
+    "version": "qx-customer-service-v1"
   },
   "endpoints": {
     "health": true,

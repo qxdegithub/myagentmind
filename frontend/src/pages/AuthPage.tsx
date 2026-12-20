@@ -4,6 +4,7 @@ import {
   ArrowRight,
   BriefcaseBusiness,
   Check,
+  CircleAlert,
   KeyRound,
   LockKeyhole,
   Mail,
@@ -26,6 +27,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [confirmPassword, setConfirmPassword] = useState('')
+  const [formError, setFormError] = useState('')
   const [busy, setBusy] = useState(false)
   const isRegister = mode === 'register'
 
@@ -33,8 +35,10 @@ export default function AuthPage({ mode }: AuthPageProps) {
 
   async function handleSubmit(event: FormEvent) {
     event.preventDefault()
+    setFormError('')
     if (isRegister && password !== confirmPassword) {
-      toast.error('两次输入的密码不一致')
+      const message = '两次输入的密码不一致'
+      setFormError(message)
       return
     }
     setBusy(true)
@@ -47,7 +51,8 @@ export default function AuthPage({ mode }: AuthPageProps) {
       }
       navigate('/chat', { replace: true })
     } catch (error) {
-      toast.error((error as Error).message)
+      const message = (error as Error).message || (isRegister ? '注册失败' : '登录失败')
+      setFormError(message)
     } finally {
       setBusy(false)
     }
@@ -82,7 +87,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
             </div>
             <div>
               <span><ShieldCheck size={15} /></span>
-              会话、画像、缓存和用量按账号强制隔离
+              会话、知识库、模型配置和用量按账号强制隔离
             </div>
             <div>
               <span><KeyRound size={15} /></span>
@@ -92,7 +97,7 @@ export default function AuthPage({ mode }: AuthPageProps) {
         </div>
 
         <div className="auth-showcase-footer">
-          <span>为后续个人知识库预留账号级文件空间</span>
+          <span>个人知识库、会话与文件记录均按账号隔离</span>
           <i />
         </div>
       </section>
@@ -110,6 +115,13 @@ export default function AuthPage({ mode }: AuthPageProps) {
           </div>
 
           <form className="auth-form" onSubmit={handleSubmit}>
+            {formError && (
+              <div className="auth-error" role="alert" aria-live="assertive">
+                <CircleAlert size={16} />
+                <span>{formError}</span>
+              </div>
+            )}
+
             {isRegister && (
               <label>
                 <span>昵称</span>

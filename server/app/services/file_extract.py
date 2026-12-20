@@ -17,7 +17,6 @@ from langchain_core.messages import HumanMessage, SystemMessage
 from pypdf import PdfReader
 
 from ..ai import complete, model_connection
-from ..config import settings
 from ..database import connect, transaction
 
 
@@ -36,37 +35,6 @@ PROMPT_SYSTEM_TEMPLATE = """你是提示词生成专家。
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
-
-def _prompt_root() -> Path:
-    root = settings.resolved_data_dir / "prompt-library"
-    root.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return root.resolve()
-
-
-def _prompt_path(user_id: str, prompt_id: int) -> Path:
-    root = _prompt_root()
-    owner_dir = (root / user_id).resolve()
-    target = (owner_dir / f"prompt-{int(prompt_id)}.txt").resolve()
-    if owner_dir.parent != root or target.parent != owner_dir:
-        raise PermissionError("非法提示词路径")
-    owner_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    return target
-
-
-def _write_prompt_file(user_id: str, prompt_id: int, content: str) -> None:
-    target = _prompt_path(user_id, prompt_id)
-    temporary = target.with_suffix(".txt.tmp")
-    temporary.write_text(content, encoding="utf-8")
-    os.chmod(temporary, 0o600)
-    temporary.replace(target)
-
-
-def _read_prompt_file(user_id: str, prompt_id: int) -> str:
-    target = _prompt_path(user_id, prompt_id)
-    if not target.exists():
-        raise FileNotFoundError("提示词文件不存在")
-    return target.read_text(encoding="utf-8")
 
 
 def normalize_fields(fields: list[dict] | None, *, required: bool) -> list[dict]:
@@ -135,10 +103,7 @@ def _owned_prompt_row(user_id: str, prompt_id: int):
 
 def get_prompt_detail(user_id: str, prompt_id: int) -> dict:
     row = _owned_prompt_row(user_id, prompt_id)
-    try:
-        content = _read_prompt_file(user_id, prompt_id)
-    except FileNotFoundError as exc:
-        raise PermissionError("无权访问该提示词") from exc
+    content = row["prompt_content"] or ""
     return {
         "id": row["id"],
         "name": row["prompt_name"],
@@ -175,8 +140,8 @@ def create_prompt(
             """
             INSERT INTO user_prompt_library (
                 user_id, prompt_name, related_fields, remark,
-                source_type, created_at, updated_at, is_deleted
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+                source_type, prompt_content, created_at, updated_at, is_deleted
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
             """,
             (
                 user_id,
@@ -184,17 +149,12 @@ def create_prompt(
                 json.dumps(fields, ensure_ascii=False),
                 remark.strip(),
                 source_type,
+                content,
                 now,
                 now,
             ),
         )
         prompt_id = int(cursor.lastrowid)
-    try:
-        _write_prompt_file(user_id, prompt_id, content)
-    except Exception:
-        with transaction() as connection:
-            connection.execute("DELETE FROM user_prompt_library WHERE id = ?", (prompt_id,))
-        raise
     return get_prompt_detail(user_id, prompt_id)
 
 
@@ -213,18 +173,19 @@ def update_prompt(
     if not clean_name or not content:
         raise ValueError("提示词名称和正文不能为空")
     fields = normalize_fields(related_fields, required=False)
-    _write_prompt_file(user_id, prompt_id, content)
     with transaction() as connection:
         connection.execute(
             """
             UPDATE user_prompt_library
-            SET prompt_name = ?, related_fields = ?, remark = ?, updated_at = ?
+            SET prompt_name = ?, related_fields = ?, remark = ?,
+                prompt_content = ?, updated_at = ?
             WHERE id = ? AND user_id = ? AND is_deleted = 0
             """,
             (
                 clean_name[:128],
                 json.dumps(fields, ensure_ascii=False),
                 remark.strip(),
+                content,
                 _now_iso(),
                 prompt_id,
                 user_id,

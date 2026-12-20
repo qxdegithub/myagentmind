@@ -1,4 +1,4 @@
-"""用 LangChain create_agent 执行第 41 课只读业务工具闭环。"""
+"""用 LangChain create_agent 执行只读业务工具。"""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from pydantic import BaseModel, Field
 from api.schemas import ChatRequest, Intent, ToolCallTrace
 from config.settings import (
     api_key_is_missing,
-    load_course_env,
+    load_qx_env,
     openai_api_key,
     openai_base_url,
     openai_model_name,
@@ -53,8 +53,8 @@ class LangChainToolRunner:
         self.prompt_manager = manager
 
     def can_call_model(self) -> bool:
-        load_course_env()
-        return os.getenv("AGENT_COURSE_DISABLE_LLM") != "1" and not api_key_is_missing(
+        load_qx_env()
+        return os.getenv("QX_DISABLE_LLM") != "1" and not api_key_is_missing(
             openai_api_key()
         )
 

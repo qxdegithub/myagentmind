@@ -1,4 +1,4 @@
-"""轻量规划工具。这里展示课程版路由、订单号抽取和 token 估算。"""
+"""轻量规划工具，负责规则路由、订单号抽取和 token 估算。"""
 
 from __future__ import annotations
 
@@ -257,11 +257,11 @@ def classify_guard_intent(user_message: str) -> Intent | None:
 
 
 def classify_intent(user_message: str) -> Intent:
-    """用可读规则做总演习路由，展示 Tool、RAG、Workflow、降级和安全分流入口。"""
+    """按规则识别 Tool、RAG、Workflow、降级和安全分流意图。"""
     guard_intent = classify_guard_intent(user_message)
     if guard_intent is not None:
         return guard_intent
-    # 模型不可用时仍提供课程兜底；这些宽泛关键词不能反向覆盖有效的模型判断。
+    # 模型不可用时仍提供规则兜底；这些宽泛关键词不能反向覆盖有效的模型判断。
     if _is_explanation(user_message) and any(term in user_message for term in ("退款", "退货", "取消订单")):
         return "general_chat"
     degradation_terms = ("SERVICE_TIMEOUT", "服务抽风", "工具超时", "接口不可用")

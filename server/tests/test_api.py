@@ -4,6 +4,7 @@ import json
 import io
 import uuid
 import zipfile
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -15,7 +16,9 @@ from app.auth import (
     get_user_model_config,
     get_user_reranker_config,
 )
-from app.database import transaction
+from app.config import settings
+from app import database as database_module
+from app.database import connect, init_database, transaction
 from app.main import app
 from app.routes import auth as auth_routes
 from app.services import embeddings as embedding_service
@@ -509,6 +512,285 @@ def test_chat_profile_cache_and_monitor_are_account_scoped(
         "/api/monitor/stats",
         headers=bob_headers,
     ).json()["overview"]["dailyBudget"] == 50
+
+
+def test_unified_sqlite_persists_accounts_usage_prompts_and_legacy_chat(
+    client: TestClient,
+) -> None:
+    account = register(client)
+    headers = auth(account["token"])
+    user_id = account["user"]["id"]
+    session_id = f"sqlite-{uuid.uuid4().hex[:10]}"
+
+    done = send_chat(
+        client,
+        account["token"],
+        message="我叫统一存储，我在平台组",
+        session_id=session_id,
+    )
+    assert done["fromCache"] is False
+
+    prompt = client.post(
+        "/api/prompt-library",
+        headers=headers,
+        json={
+            "name": "SQLite 提示词",
+            "related_fields": [{"name": "姓名"}],
+            "remark": "验证正文入库",
+            "prompt_content": "只输出 JSON 对象。",
+            "source_type": "manual",
+        },
+    )
+    assert prompt.status_code == 200
+
+    with connect() as connection:
+        user_row = connection.execute(
+            "SELECT email, model_config FROM app_users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+        assert user_row["email"] == account["user"]["email"]
+        assert isinstance(json.loads(user_row["model_config"]), dict)
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM auth_tokens WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()["count"] == 1
+        assert connection.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM model_usage_calls
+            WHERE user_id = ? AND feature = 'chat'
+            """,
+            (user_id,),
+        ).fetchone()["count"] == 1
+        assert connection.execute(
+            """
+            SELECT COUNT(*) AS count
+            FROM legacy_chat_sessions
+            WHERE user_id = ? AND session_id = ?
+            """,
+            (user_id, session_id),
+        ).fetchone()["count"] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM user_profiles WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()["count"] == 1
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM response_cache WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()["count"] >= 1
+        prompt_row = connection.execute(
+            """
+            SELECT prompt_content
+            FROM user_prompt_library
+            WHERE id = ? AND user_id = ?
+            """,
+            (prompt.json()["id"], user_id),
+        ).fetchone()
+        assert prompt_row["prompt_content"] == "只输出 JSON 对象。"
+
+    for legacy_file in (
+        "users.json",
+        "auth_tokens.json",
+        "monitor.json",
+        "sessions.json",
+        "profiles.json",
+        "cache.json",
+        "personas.json",
+    ):
+        assert not (settings.resolved_data_dir / legacy_file).exists()
+    assert not (settings.resolved_data_dir / "prompt-library").exists()
+
+
+def test_legacy_json_and_prompt_files_migrate_to_sqlite_once(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    fake_settings = SimpleNamespace(
+        resolved_data_dir=tmp_path,
+        resolved_database_path=tmp_path / "workmind.db",
+    )
+    monkeypatch.setattr(database_module, "settings", fake_settings)
+    init_database()
+
+    created_at = "2026-12-19T10:00:00+08:00"
+    (tmp_path / "users.json").write_text(
+        json.dumps(
+            {
+                "usr_legacy": {
+                    "id": "usr_legacy",
+                    "email": "legacy@example.com",
+                    "name": "旧账号",
+                    "password": {
+                        "salt": "00",
+                        "hash": "01",
+                        "iterations": 390000,
+                    },
+                    "modelConfig": {"baseUrl": "https://example.com/v1"},
+                    "createdAt": created_at,
+                    "updatedAt": created_at,
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "auth_tokens.json").write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "token-hash": {
+                        "userId": "usr_legacy",
+                        "createdAt": 1,
+                        "expiresAt": 9_999_999_999,
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "monitor.json").write_text(
+        json.dumps(
+            {
+                "users": {
+                    "usr_legacy": {
+                        "dailyBudget": 88,
+                        "calls": [
+                            {
+                                "time": created_at,
+                                "feature": "chat",
+                                "inputT": 10,
+                                "outputT": 5,
+                                "costUSD": 0.01,
+                                "costCNY": 0.072,
+                                "latencyMs": 120,
+                                "fromCache": False,
+                                "traceId": "legacy-trace",
+                            }
+                        ],
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "sessions.json").write_text(
+        json.dumps(
+            {
+                "usr_legacy": {
+                    "legacy-session": [
+                        {"role": "human", "content": "你好"},
+                        {"role": "ai", "content": "你好"},
+                    ]
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "profiles.json").write_text(
+        json.dumps({"usr_legacy": {"name": "旧画像"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (tmp_path / "cache.json").write_text(
+        json.dumps(
+            {
+                "entries": {
+                    "legacy-cache": {
+                        "userId": "usr_legacy",
+                        "content": "缓存内容",
+                        "tokens": 12,
+                        "ts": 1,
+                        "metadata": {},
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "personas.json").write_text(
+        json.dumps(
+            {
+                "usr_legacy": {
+                    "legacy-persona": {
+                        "label": "旧人设",
+                        "icon": "✨",
+                        "desc": "迁移测试",
+                        "prompt": "测试提示词",
+                        "sortOrder": 3,
+                    }
+                }
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    prompt_root = tmp_path / "prompt-library" / "usr_legacy"
+    prompt_root.mkdir(parents=True)
+    (prompt_root / "prompt-1.txt").write_text("旧提示词正文", encoding="utf-8")
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO user_prompt_library (
+                id, user_id, prompt_name, related_fields, remark,
+                source_type, prompt_content, created_at, updated_at, is_deleted
+            ) VALUES (
+                1, 'usr_legacy', '旧提示词', '[]', '',
+                'manual', '', ?, ?, 0
+            )
+            """,
+            (created_at, created_at),
+        )
+    with connect() as connection:
+        connection.execute("DELETE FROM storage_migrations")
+
+    init_database()
+    with connect() as connection:
+        assert connection.execute(
+            "SELECT email FROM app_users WHERE user_id = 'usr_legacy'"
+        ).fetchone()["email"] == "legacy@example.com"
+        assert connection.execute(
+            "SELECT daily_budget FROM user_budgets WHERE user_id = 'usr_legacy'"
+        ).fetchone()["daily_budget"] == 88
+        assert connection.execute(
+            "SELECT history FROM legacy_chat_sessions"
+        ).fetchone()["history"].startswith("[")
+        assert json.loads(
+            connection.execute(
+                "SELECT profile FROM user_profiles WHERE user_id = 'usr_legacy'"
+            ).fetchone()["profile"]
+        )["name"] == "旧画像"
+        assert connection.execute(
+            "SELECT COUNT(*) AS count FROM personas WHERE user_id = 'usr_legacy'"
+        ).fetchone()["count"] == 1
+        assert connection.execute(
+            "SELECT prompt_content FROM user_prompt_library WHERE id = 1"
+        ).fetchone()["prompt_content"] == "旧提示词正文"
+        first_counts = tuple(
+            connection.execute(
+                f"SELECT COUNT(*) AS count FROM {table}"
+            ).fetchone()["count"]
+            for table in (
+                "app_users",
+                "model_usage_calls",
+                "legacy_chat_sessions",
+                "response_cache",
+            )
+        )
+
+    init_database()
+    with connect() as connection:
+        second_counts = tuple(
+            connection.execute(
+                f"SELECT COUNT(*) AS count FROM {table}"
+            ).fetchone()["count"]
+            for table in (
+                "app_users",
+                "model_usage_calls",
+                "legacy_chat_sessions",
+                "response_cache",
+            )
+        )
+    assert second_counts == first_counts
 
 
 def test_current_modules_are_mounted() -> None:

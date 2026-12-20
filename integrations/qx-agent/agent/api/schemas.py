@@ -1,4 +1,4 @@
-"""Pydantic 请求响应模型。第 41 课把所有公开 API 契约集中放在这里。"""
+"""QX 客服 Agent 的公开请求与响应契约。"""
 
 from __future__ import annotations
 
@@ -36,7 +36,6 @@ NextAction = Literal["answer_user", "ask_clarification", "transfer_to_human"]
 
 CAPABILITIES_PATH = Path(__file__).with_name("agent_capabilities.json")
 CASES_PATH = Path(__file__).with_name("cases.yml")
-DEFAULT_COURSE_ENV_PATH = Path(__file__).resolve().parents[2] / "course.env"
 DEFAULT_ECOMMERCE_BASE_URL = "http://127.0.0.1:8081"
 TRACE_SCHEMA_VERSION = "trace_event_v1"
 

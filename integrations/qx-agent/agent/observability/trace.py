@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from api.schemas import *
-from config.settings import TRACE_SCHEMA_VERSION
+from config.settings import QX_AGENT_VERSION, TRACE_SCHEMA_VERSION
 
 class TraceEventNormalizer:
     """把模块事件整理成公开 trace schema。
@@ -61,7 +61,7 @@ class TraceEventNormalizer:
         return TraceEvent(
             event_type=event_type,
             timestamp=datetime.now(timezone.utc),
-            agent_mode="lesson-41-final-rehearsal",
+            agent_mode=QX_AGENT_VERSION,
             step=step,
             schema_version=TRACE_SCHEMA_VERSION,
             category=category,
@@ -173,11 +173,14 @@ class TraceEventNormalizer:
 
 class TraceStore:
     def __init__(self) -> None:
-        """初始化本课服务对象，把可替换依赖固定在实例上，便于总演习和测试复用。"""
+        """初始化 Trace 存储并把可替换依赖固定在实例上，便于测试复用。"""
         self._events: dict[str, list[TraceEvent]] = {}
         self._active_trace_ids: dict[str, str] = {}
         self._event_count_by_trace: dict[str, int] = {}
-        self._db_path = os.getenv("QX_TRACE_DB_PATH", "").strip()
+        self._db_path = (
+            os.getenv("WORKMIND_DB_PATH", "").strip()
+            or os.getenv("QX_TRACE_DB_PATH", "").strip()
+        )
         self._db_lock = threading.RLock()
         if self._db_path:
             self._ensure_schema()
@@ -189,7 +192,7 @@ class TraceStore:
         return connection
 
     def _ensure_schema(self) -> None:
-        os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(self._db_path)), exist_ok=True)
         with self._db_lock:
             connection = self._connect()
             try:
@@ -226,7 +229,7 @@ class TraceStore:
                 connection.close()
 
     def clear(self) -> None:
-        """清空测试会话 Trace，保证课程用例之间互不串扰。"""
+        """清空测试会话 Trace，保证测试用例之间互不串扰。"""
         self._events.clear()
         self._active_trace_ids.clear()
         self._event_count_by_trace.clear()

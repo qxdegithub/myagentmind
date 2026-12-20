@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import re
 import secrets
 import time
@@ -12,13 +13,13 @@ from fastapi import Depends, HTTPException
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .config import settings
+from .database import connect, transaction
 from .services.embeddings import (
     LOCAL_EMBEDDING_MODEL,
     LOCAL_EMBEDDING_PROFILE,
     embedding_profile,
 )
 from .services.personas import ensure_user_personas
-from .storage import auth_tokens_file, user_data_dir, users_file
 
 
 PASSWORD_ITERATIONS = 390_000
@@ -36,12 +37,16 @@ def _normalize_email(value: str) -> str:
     return value.strip().lower()
 
 
-def _hash_password(password: str, salt: bytes) -> str:
+def _hash_password(
+    password: str,
+    salt: bytes,
+    iterations: int = PASSWORD_ITERATIONS,
+) -> str:
     digest = hashlib.pbkdf2_hmac(
         "sha256",
         password.encode("utf-8"),
         salt,
-        PASSWORD_ITERATIONS,
+        iterations,
     )
     return digest.hex()
 
@@ -49,7 +54,11 @@ def _hash_password(password: str, salt: bytes) -> str:
 def _verify_password(password: str, credential: dict) -> bool:
     salt = bytes.fromhex(credential["salt"])
     expected = credential["hash"]
-    actual = _hash_password(password, salt)
+    actual = _hash_password(
+        password,
+        salt,
+        int(credential.get("iterations") or PASSWORD_ITERATIONS),
+    )
     return hmac.compare_digest(expected, actual)
 
 
@@ -66,16 +75,36 @@ def public_user(user: dict) -> dict:
     }
 
 
+def _user_from_row(row: Any) -> Optional[dict]:
+    if not row:
+        return None
+    try:
+        model_config = json.loads(row["model_config"])
+    except (TypeError, json.JSONDecodeError):
+        model_config = {}
+    return {
+        "id": row["user_id"],
+        "email": row["email"],
+        "name": row["name"],
+        "password": {
+            "salt": row["password_salt"],
+            "hash": row["password_hash"],
+            "iterations": row["password_iterations"],
+        },
+        "modelConfig": model_config if isinstance(model_config, dict) else {},
+        "createdAt": row["created_at"],
+        "updatedAt": row["updated_at"],
+    }
+
+
 def _user_by_email(email: str) -> Optional[dict]:
     target = _normalize_email(email)
-    return next(
-        (
-            user
-            for user in users_file.read().values()
-            if user.get("email") == target
-        ),
-        None,
-    )
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT * FROM app_users WHERE email = ?",
+            (target,),
+        ).fetchone()
+    return _user_from_row(row)
 
 
 def register_user(*, email: str, password: str, name: str) -> tuple[str, dict]:
@@ -93,6 +122,20 @@ def register_user(*, email: str, password: str, name: str) -> tuple[str, dict]:
     salt = secrets.token_bytes(24)
     user_id = f"usr_{secrets.token_hex(12)}"
     timestamp = _now_iso()
+    model_config = {
+        "apiKey": "",
+        "baseUrl": settings.llm_base_url,
+        "model": settings.primary_model,
+        "useDemoMode": False,
+        "embedApiKey": "",
+        "embedBaseUrl": "",
+        "embedModel": DEFAULT_EMBED_MODEL,
+        "useLocalEmbedding": False,
+        "rerankApiKey": "",
+        "rerankBaseUrl": "",
+        "rerankModel": DEFAULT_RERANK_MODEL,
+        "useLocalReranker": False,
+    }
     user = {
         "id": user_id,
         "email": normalized_email,
@@ -102,25 +145,30 @@ def register_user(*, email: str, password: str, name: str) -> tuple[str, dict]:
             "hash": _hash_password(password, salt),
             "iterations": PASSWORD_ITERATIONS,
         },
-        "modelConfig": {
-            "apiKey": "",
-            "baseUrl": settings.llm_base_url,
-            "model": settings.primary_model,
-            "useDemoMode": False,
-            "embedApiKey": "",
-            "embedBaseUrl": "",
-            "embedModel": DEFAULT_EMBED_MODEL,
-            "useLocalEmbedding": False,
-            "rerankApiKey": "",
-            "rerankBaseUrl": "",
-            "rerankModel": DEFAULT_RERANK_MODEL,
-            "useLocalReranker": False,
-        },
+        "modelConfig": model_config,
         "createdAt": timestamp,
         "updatedAt": timestamp,
     }
-    users_file.update(lambda data: data.update({user_id: user}))
-    user_data_dir(user_id)
+    with transaction() as connection:
+        connection.execute(
+            """
+            INSERT INTO app_users (
+                user_id, email, name, password_salt, password_hash,
+                password_iterations, model_config, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                user_id,
+                normalized_email,
+                clean_name,
+                salt.hex(),
+                user["password"]["hash"],
+                PASSWORD_ITERATIONS,
+                json.dumps(model_config, ensure_ascii=False),
+                timestamp,
+                timestamp,
+            ),
+        )
     ensure_user_personas(user_id)
     return issue_token(user_id), public_user(user)
 
@@ -136,42 +184,47 @@ def issue_token(user_id: str) -> str:
     token = secrets.token_urlsafe(36)
     created = time.time()
     expires = created + settings.auth_token_days * 24 * 60 * 60
-
-    def mutate(data: dict) -> None:
-        tokens = data.setdefault("tokens", {})
-        expired = [
-            key
-            for key, item in tokens.items()
-            if float(item.get("expiresAt", 0)) <= created
-        ]
-        for key in expired:
-            tokens.pop(key, None)
-        tokens[_token_hash(token)] = {
-            "userId": user_id,
-            "createdAt": created,
-            "expiresAt": expires,
-        }
-
-    auth_tokens_file.update(mutate)
+    with transaction() as connection:
+        connection.execute(
+            "DELETE FROM auth_tokens WHERE expires_at <= ?",
+            (created,),
+        )
+        connection.execute(
+            """
+            INSERT INTO auth_tokens (
+                token_hash, user_id, created_at, expires_at
+            ) VALUES (?, ?, ?, ?)
+            """,
+            (_token_hash(token), user_id, created, expires),
+        )
     return token
 
 
 def revoke_token(token: str) -> None:
-    def mutate(data: dict) -> None:
-        data.setdefault("tokens", {}).pop(_token_hash(token), None)
-
-    auth_tokens_file.update(mutate)
+    with transaction() as connection:
+        connection.execute(
+            "DELETE FROM auth_tokens WHERE token_hash = ?",
+            (_token_hash(token),),
+        )
 
 
 def user_from_token(token: str) -> Optional[dict]:
     token_key = _token_hash(token)
-    session = auth_tokens_file.read().get("tokens", {}).get(token_key)
+    with connect() as connection:
+        session = connection.execute(
+            """
+            SELECT user_id, expires_at
+            FROM auth_tokens
+            WHERE token_hash = ?
+            """,
+            (token_key,),
+        ).fetchone()
     if not session:
         return None
-    if float(session.get("expiresAt", 0)) <= time.time():
+    if float(session["expires_at"]) <= time.time():
         revoke_token(token)
         return None
-    return users_file.read().get(session.get("userId"))
+    return get_user_by_id(session["user_id"])
 
 
 def get_current_user(
@@ -186,7 +239,20 @@ def get_current_user(
 
 
 def get_user_by_id(user_id: str) -> Optional[dict]:
-    return users_file.read().get(user_id)
+    with connect() as connection:
+        row = connection.execute(
+            "SELECT * FROM app_users WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return _user_from_row(row)
+
+
+def list_user_ids() -> list[str]:
+    with connect() as connection:
+        rows = connection.execute(
+            "SELECT user_id FROM app_users ORDER BY created_at ASC"
+        ).fetchall()
+    return [str(row["user_id"]) for row in rows]
 
 
 def get_user_model_config(user_id: str) -> dict:
@@ -354,8 +420,13 @@ def update_user_model_config(
 
     timestamp = _now_iso()
 
-    def mutate(data: dict) -> None:
-        user = data.get(user_id)
+    with transaction() as connection:
+        user = _user_from_row(
+            connection.execute(
+                "SELECT * FROM app_users WHERE user_id = ?",
+                (user_id,),
+            ).fetchone()
+        )
         if not user:
             raise ValueError("账号不存在")
         config = user.setdefault("modelConfig", {})
@@ -393,7 +464,16 @@ def update_user_model_config(
             config["rerankApiKey"] = rerank_api_key.strip()
         if use_local_reranker is not None:
             config["useLocalReranker"] = use_local_reranker
-        user["updatedAt"] = timestamp
-
-    users_file.update(mutate)
+        connection.execute(
+            """
+            UPDATE app_users
+            SET model_config = ?, updated_at = ?
+            WHERE user_id = ?
+            """,
+            (
+                json.dumps(config, ensure_ascii=False),
+                timestamp,
+                user_id,
+            ),
+        )
     return public_model_config(user_id)

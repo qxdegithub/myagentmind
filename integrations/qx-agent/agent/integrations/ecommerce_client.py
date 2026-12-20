@@ -1,4 +1,4 @@
-"""QX业务后端集成层。课程代码通过这里获取实时订单事实。"""
+"""QX 业务后端集成层，用于获取实时订单、商品和售后事实。"""
 
 from __future__ import annotations
 
@@ -16,9 +16,9 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-from config.settings import ecommerce_base_url, load_course_env
+from config.settings import ecommerce_base_url, load_qx_env
 
-COURSE_SEED_ORDER_MIRRORS: dict[str, dict[str, Any]] = {
+DEMO_ORDER_MIRRORS: dict[str, dict[str, Any]] = {
     "SO20260601090000008-a1000008": {
         "orderNo": "SO20260601090000008-a1000008",
         "userId": "U1001",
@@ -46,7 +46,7 @@ COURSE_SEED_ORDER_MIRRORS: dict[str, dict[str, Any]] = {
     },
 }
 
-COURSE_SEED_PRODUCT_MIRRORS: list[dict[str, Any]] = [
+DEMO_PRODUCT_MIRRORS: list[dict[str, Any]] = [
     {
         "id": 1,
         "name": "降噪蓝牙耳机",
@@ -68,7 +68,7 @@ COURSE_SEED_PRODUCT_MIRRORS: list[dict[str, Any]] = [
     }
 ]
 
-COURSE_SEED_AFTER_SALE_MIRRORS: dict[str, list[dict[str, Any]]] = {
+DEMO_AFTER_SALE_MIRRORS: dict[str, list[dict[str, Any]]] = {
     "SO20260602103000009-a1000009": [
         {
             "requestId": "AS-STORY-REFUND-0009",
@@ -81,9 +81,9 @@ COURSE_SEED_AFTER_SALE_MIRRORS: dict[str, list[dict[str, Any]]] = {
 }
 
 
-def course_seed_mirror_enabled() -> bool:
-    """业务种子镜像只供显式离线课程测试使用，不能掩盖在线接口故障。"""
-    return os.getenv("AGENT_COURSE_OFFLINE_FACTS") == "1"
+def demo_seed_mirror_enabled() -> bool:
+    """演示事实镜像只供显式离线模式使用，不能掩盖在线接口故障。"""
+    return os.getenv("QX_OFFLINE_FACTS") == "1"
 
 
 def local_facts_only_enabled() -> bool:
@@ -95,12 +95,12 @@ def _with_fact_source(value: dict[str, Any], source: str) -> dict[str, Any]:
     return {**value, "_fact_source": source}
 
 def delegated_service_headers(current_user_id: str | None) -> dict[str, str]:
-    """总演习只用业务事实中的当前用户构造已认证 Agent 服务身份。"""
-    load_course_env()
+    """使用业务事实中的当前用户构造已认证 Agent 服务身份。"""
+    load_qx_env()
     user_id = str(current_user_id or "").strip()
     token = os.getenv(
         "AGENT_ECOMMERCE_SERVICE_TOKEN",
-        os.getenv("AGENT_SERVICE_AUTH_TOKEN", "course-debug-agent-service"),
+        os.getenv("AGENT_SERVICE_AUTH_TOKEN", "qx-local-agent-service"),
     ).strip()
     if not user_id or not token:
         return {}
@@ -112,7 +112,7 @@ def ecommerce_get(
     delegated_user_id: str | None = None,
 ) -> dict[str, Any] | list[Any] | None:
     """封装业务后端 GET 调用，统一处理响应结构和错误边界。"""
-    # 课程业务后端通常运行在 localhost；不继承宿主机 HTTP 代理，避免本地请求被代理劫持。
+    # 业务后端通常运行在 localhost；不继承宿主机 HTTP 代理，避免本地请求被代理劫持。
     with httpx.Client(timeout=5, trust_env=False) as client:
         response = client.get(
             f"{ecommerce_base_url()}{path}",
@@ -156,18 +156,18 @@ def order_fact_from_ecommerce(target_order_no: str, current_user_id: str) -> dic
             else:
                 enriched["returnable"] = None
         return enriched
-    if not course_seed_mirror_enabled():
+    if not demo_seed_mirror_enabled():
         return None
-    mirror = COURSE_SEED_ORDER_MIRRORS.get(target_order_no)
+    mirror = DEMO_ORDER_MIRRORS.get(target_order_no)
     return (
-        _with_fact_source({**mirror, "userId": current_user_id}, "course_seed_mirror")
+        _with_fact_source({**mirror, "userId": current_user_id}, "demo_seed_mirror")
         if mirror
         else None
     )
 
 
 def products_from_ecommerce(keyword: str) -> list[dict[str, Any]]:
-    """查询实时商品事实；课程离线演练只回退到固定、可识别的商品样例。"""
+    """查询实时商品事实；离线演示只回退到明确标识的商品样例。"""
     if local_facts_only_enabled():
         products = None
     else:
@@ -178,12 +178,12 @@ def products_from_ecommerce(keyword: str) -> list[dict[str, Any]]:
             products = None
     if isinstance(products, list):
         return [_with_fact_source(item, "business_api") for item in products if isinstance(item, dict)]
-    if not course_seed_mirror_enabled():
+    if not demo_seed_mirror_enabled():
         return []
     normalized = keyword.replace(" ", "")
     return [
-        _with_fact_source(item, "course_seed_mirror")
-        for item in COURSE_SEED_PRODUCT_MIRRORS
+        _with_fact_source(item, "demo_seed_mirror")
+        for item in DEMO_PRODUCT_MIRRORS
         if any(term in normalized for term in ("耳机", "降噪", "通勤")) and "耳机" in str(item.get("name"))
     ]
 
@@ -213,9 +213,9 @@ def after_sale_requests_from_ecommerce(order_id: str, current_user_id: str) -> l
             requests = None
     if isinstance(requests, list):
         return [_with_fact_source(item, "business_api") for item in requests if isinstance(item, dict)]
-    if not course_seed_mirror_enabled():
+    if not demo_seed_mirror_enabled():
         return None
     return [
-        _with_fact_source({**item, "userId": current_user_id}, "course_seed_mirror")
-        for item in COURSE_SEED_AFTER_SALE_MIRRORS.get(order_id, [])
+        _with_fact_source({**item, "userId": current_user_id}, "demo_seed_mirror")
+        for item in DEMO_AFTER_SALE_MIRRORS.get(order_id, [])
     ]

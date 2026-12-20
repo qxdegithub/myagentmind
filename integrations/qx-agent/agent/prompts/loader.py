@@ -1,4 +1,4 @@
-"""第 41 课轻量 Prompt Registry：选择、排序并记录真实加载的规则片段。"""
+"""轻量 Prompt Registry：选择、排序并记录真实加载的规则片段。"""
 
 from __future__ import annotations
 
@@ -110,5 +110,5 @@ prompt_manager = PromptManager()
 
 
 def load_prompt(name: str) -> str:
-    """兼容课程测试和少量直接读取场景；新执行链路统一使用 PromptManager。"""
+    """兼容直接读取场景；正式执行链路统一使用 PromptManager。"""
     return prompt_manager.load(name.removesuffix(".md"))

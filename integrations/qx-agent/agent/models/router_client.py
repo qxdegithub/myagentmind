@@ -1,4 +1,4 @@
-"""第 41 课：真实模型路由客户端。"""
+"""QX 客服模型的意图路由客户端。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from api.schemas import Intent, RoutePlanCandidate, ToolCandidate
 from config.settings import (
     api_key_is_missing,
-    load_course_env,
+    load_qx_env,
     openai_api_key,
     openai_base_url,
     openai_model_name,
@@ -38,9 +38,9 @@ class RouteModelClient:
         self.prompt_manager = manager
 
     def can_call_model(self) -> bool:
-        """检查当前课程环境是否能真实调用聊天模型。"""
-        load_course_env()
-        if os.getenv("AGENT_COURSE_DISABLE_LLM") == "1":
+        """检查当前运行环境是否能调用聊天模型。"""
+        load_qx_env()
+        if os.getenv("QX_DISABLE_LLM") == "1":
             return False
         if api_key_is_missing(openai_api_key()):
             return False
@@ -134,7 +134,7 @@ class RouteModelClient:
 
     @classmethod
     def _extract_intent(cls, content: str) -> Intent | None:
-        """保留给旧课程测试和调试脚本使用；正式链路使用完整候选校验。"""
+        """保留给旧调用和调试脚本使用；正式链路使用完整候选校验。"""
         payload = cls._extract_json_object(content)
         if payload is None:
             return None
@@ -149,7 +149,7 @@ class RouteModelClient:
         return ChatOpenAI
 
     def _create_chat_model(self, *, temperature: float) -> Any:
-        load_course_env()
+        load_qx_env()
         chat_model_class = self._chat_model_class()
         return chat_model_class(
             model=openai_model_name(),

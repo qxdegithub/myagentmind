@@ -1,4 +1,4 @@
-"""第 41 课：基于受控事实生成最终客服回复的真实模型客户端。"""
+"""基于受控事实生成最终 QX 客服回复的模型客户端。"""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from api.schemas import ChatRequest, Citation, Intent, ToolCallTrace
 from config.settings import (
     api_key_is_missing,
-    load_course_env,
+    load_qx_env,
     openai_api_key,
     openai_base_url,
     openai_model_name,
@@ -46,9 +46,9 @@ class FinalAnswerModelClient:
         self.prompt_manager = manager
 
     def can_call_model(self) -> bool:
-        """检查当前课程环境是否能真实调用聊天模型。"""
-        load_course_env()
-        if os.getenv("AGENT_COURSE_DISABLE_LLM") == "1":
+        """检查当前运行环境是否能调用聊天模型。"""
+        load_qx_env()
+        if os.getenv("QX_DISABLE_LLM") == "1":
             return False
         if api_key_is_missing(openai_api_key()):
             return False
@@ -175,7 +175,7 @@ class FinalAnswerModelClient:
         return ChatOpenAI
 
     def _create_chat_model(self, *, temperature: float, enable_thinking: bool = False) -> Any:
-        load_course_env()
+        load_qx_env()
         chat_model_class = self._chat_model_class()
         extra_body = None
         if "siliconflow.cn" in openai_base_url():

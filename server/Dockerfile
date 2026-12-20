@@ -7,7 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1 \
     PIP_DEFAULT_TIMEOUT=120 \
     PORT=8000 \
-    DATA_DIR=/app/data
+    DATA_DIR=/app/data \
+    WORKMIND_DB_PATH=/app/data/workmind.db
 
 WORKDIR /app
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from api.schemas import *
-from config.settings import TRACE_SCHEMA_VERSION
+from config.settings import QX_AGENT_VERSION, TRACE_SCHEMA_VERSION
 from integrations.ecommerce_client import order_fact_from_ecommerce
 from observability.trace import public_trace_summary
 from state.session_state import SUBMITTED_ACTIONS, WORKFLOW_CHECKPOINTS
@@ -82,7 +82,7 @@ def blocked_resume_response(
     trace_store: Any,
     business_recheck_payload: dict[str, Any] | None = None,
 ) -> ChatResumeResponse:
-    """构造被阻断的恢复响应，把失败原因显式暴露给课程观察台。"""
+    """构造被阻断的恢复响应，并向调用方返回明确的失败原因。"""
     recheck = business_recheck_payload or {"passed": False, "reason": reason, "mismatches": {}}
     return ChatResumeResponse(
         session_id=request.session_id,
@@ -93,7 +93,7 @@ def blocked_resume_response(
         workflow=None,
         business_recheck=recheck,
         session_state={
-            "agent_version": "lesson-41-final-rehearsal",
+            "agent_version": QX_AGENT_VERSION,
             "workflow": None,
             "trace": {"schema_version": TRACE_SCHEMA_VERSION, "event_count": len(trace_store.list(request.session_id)), "public_trace_only": True},
         },
@@ -118,7 +118,7 @@ def resume_from_checkpoint(request: ChatResumeRequest, trace_store: Any) -> Chat
     if request.decision == "approved":
         workflow["status"] = "completed"
         workflow["pending_action"] = "approval_accepted"
-        answer = "售后主管已批准模拟退款申请，系统记录审批通过；本课程版本不执行真实资金退款。"
+        answer = "售后主管已批准退款申请，系统已记录审批通过；当前环境不执行真实资金退款。"
         status: Literal["completed", "paused", "rejected", "blocked"] = "completed"
         request_id = SUBMITTED_ACTIONS.setdefault(idempotency_key, {"request_id": f"refund-{request.workflow_id}"})["request_id"]
     elif request.decision == "rejected":
@@ -185,7 +185,7 @@ def resume_from_checkpoint(request: ChatResumeRequest, trace_store: Any) -> Chat
         workflow=workflow,
         business_recheck=recheck,
         session_state={
-            "agent_version": "lesson-41-final-rehearsal",
+            "agent_version": QX_AGENT_VERSION,
             "workflow": workflow,
             "cost_summary": cost_summary,
             "trace": public_trace_summary(request.session_id),

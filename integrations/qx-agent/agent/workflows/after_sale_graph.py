@@ -1,4 +1,4 @@
-"""第 41 课真实 LangGraph 售后审批入口，保持现有 checkpoint/resume 契约。"""
+"""LangGraph 售后审批工作流，保持 checkpoint/resume 契约。"""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ from api.schemas import ChatRequest, Citation
 from tools.runtime_context import logistics_status_from_order, order_status
 from workflows.resume import build_refund_workflow_checkpoint
 
-def course_today() -> date:
-    """固定课程快照的默认日期；需要实时业务日期时可通过环境变量覆盖。"""
-    configured = os.getenv("AGENT_COURSE_TODAY")
-    # 课程订单是固定快照，默认基准日也必须固定，避免已发布案例随机器日期自然失效。
+def business_today() -> date:
+    """返回售后业务基准日，可通过 QX_BUSINESS_DATE 覆盖。"""
+    configured = os.getenv("QX_BUSINESS_DATE")
+    # 演示订单使用固定基准日，避免样例随时间推移失效。
     return date.fromisoformat(configured) if configured else date(2026, 7, 15)
 
 
@@ -33,7 +33,7 @@ class RefundApprovalState(TypedDict, total=False):
 class RefundApprovalGraph:
     """用三个显式节点展示事实、政策和 HITL checkpoint 如何串成售后流程。"""
 
-    graph_name = "lesson41_refund_approval_graph"
+    graph_name = "qx_refund_approval_graph"
 
     def __init__(self) -> None:
         graph = StateGraph(RefundApprovalState)
@@ -144,7 +144,7 @@ class ReceivedReturnState(TypedDict, total=False):
 class ReceivedReturnGraph:
     """签收后退货只做资格准备，不自动提交或批准退货。"""
 
-    graph_name = "lesson41_received_return_graph"
+    graph_name = "qx_received_return_graph"
 
     def __init__(self) -> None:
         graph = StateGraph(ReceivedReturnState)
@@ -188,7 +188,7 @@ class ReceivedReturnGraph:
         signed_days: int | None = None
         if raw_signed_at:
             try:
-                signed_days = (course_today() - datetime.fromisoformat(str(raw_signed_at).replace("Z", "+00:00")).date()).days
+                signed_days = (business_today() - datetime.fromisoformat(str(raw_signed_at).replace("Z", "+00:00")).date()).days
             except ValueError:
                 signed_days = None
         returnable = order.get("returnable")
