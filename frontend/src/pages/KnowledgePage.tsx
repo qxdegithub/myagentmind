@@ -191,8 +191,6 @@ export default function KnowledgePage() {
     }
   }
 
-  const latest = [...messages].reverse().find((item) => item.data)?.data
-
   return (
     <div className="knowledge-page">
       <aside className="knowledge-side">
@@ -353,41 +351,6 @@ export default function KnowledgePage() {
         </form>
       </section>
 
-      <aside className="knowledge-trace">
-        <div className="knowledge-trace-heading">执行与证据</div>
-        {latest ? (
-          <>
-            <div className="trace-summary">
-              <span>Trace ID</span>
-              <Link
-                className="knowledge-trace-id-link"
-                to={`/traces?traceId=${encodeURIComponent(latest.traceId)}`}
-              >
-                {latest.traceId}
-              </Link>
-              <span>当前问题</span>
-              <p>{latest.rewrittenQuery}</p>
-              <small>置信度 {Math.round(latest.confidence * 100)}%</small>
-            </div>
-            <div className="trace-steps">
-              {latest.stages.map((stage, index) => (
-                <div key={`${stage.node}_${index}`}>
-                  <i>{index + 1}</i>
-                  <span>
-                    <strong>{stage.node}</strong>
-                    <small>
-                      {stage.count !== undefined ? `${stage.count} 条` : ''}
-                      {stage.latencyMs !== undefined ? ` · ${stage.latencyMs}ms` : ''}
-                    </small>
-                  </span>
-                </div>
-              ))}
-            </div>
-          </>
-        ) : (
-          <p className="trace-empty">提出知识问题后，这里会显示 LangGraph 每一步。</p>
-        )}
-      </aside>
     </div>
   )
 }

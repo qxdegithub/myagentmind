@@ -5130,7 +5130,7 @@ textarea.input {
 /* Enterprise knowledge copilot */
 .knowledge-page {
   display: grid;
-  grid-template-columns: 290px minmax(0, 1fr) 245px;
+  grid-template-columns: 290px minmax(0, 1fr);
   height: 100%;
   overflow: hidden;
   background: var(--bg);
@@ -5773,7 +5773,7 @@ textarea.input {
 /* Dedicated QX customer-service chat */
 .xz-chat-page {
   display: grid;
-  grid-template-columns: 190px minmax(0, 1fr) 300px;
+  grid-template-columns: 190px minmax(0, 1fr);
   height: 100%;
   overflow: hidden;
   background: var(--bg);
@@ -6145,6 +6145,67 @@ textarea.input {
   color: var(--success);
 }
 
+.xz-inline-clarification {
+  margin-top: 8px;
+}
+
+.xz-clarification button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  color: var(--text-2);
+  background: var(--surface);
+  font-size: 10px;
+  cursor: pointer;
+}
+
+.xz-clarification button:hover {
+  color: var(--primary);
+  border-color: color-mix(in srgb, var(--primary) 45%, var(--border));
+}
+
+.xz-inline-approval {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid color-mix(in srgb, var(--warning) 40%, var(--border));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--warning) 8%, var(--surface));
+}
+
+.xz-inline-approval-copy {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--warning);
+}
+
+.xz-inline-approval-copy span,
+.xz-inline-approval-copy strong,
+.xz-inline-approval-copy small {
+  display: block;
+}
+
+.xz-inline-approval-copy strong {
+  color: var(--text);
+  font-size: 11px;
+}
+
+.xz-inline-approval-copy small {
+  margin-top: 2px;
+  color: var(--text-2);
+  font-size: 9px;
+}
+
+.xz-inline-approval .xz-approval-actions {
+  flex: 0 0 auto;
+  margin-top: 0;
+}
+
 .xz-composer {
   display: flex;
   align-items: flex-end;
@@ -6398,7 +6459,7 @@ textarea.input {
 
 @media (max-width: 1280px) {
   .xz-chat-page {
-    grid-template-columns: 170px minmax(0, 1fr) 250px;
+    grid-template-columns: 170px minmax(0, 1fr);
   }
 }
 
@@ -6407,12 +6468,15 @@ textarea.input {
     grid-template-columns: 170px minmax(0, 1fr);
   }
 
-  .xz-observer {
-    display: none;
-  }
-
   .xz-examples {
     grid-template-columns: 1fr;
+  }
+}
+
+@media (max-width: 600px) {
+  .xz-inline-approval {
+    align-items: stretch;
+    flex-direction: column;
   }
 }
 

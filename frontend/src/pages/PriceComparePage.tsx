@@ -13,7 +13,6 @@ import {
   FileText,
   History,
   MessageSquarePlus,
-  RefreshCw,
   Send,
   ShieldAlert,
   Trash2,
@@ -109,23 +108,6 @@ interface StoredPriceMessage {
   role: 'user' | 'assistant'
   content: string
   response: PriceResponse | Record<string, never>
-  createdAt: string
-}
-
-interface TraceSummary {
-  traceId: string
-  title: string
-  eventCount: number
-  createdAt: string
-}
-
-interface TraceEvent {
-  id: number
-  stage: string
-  level: string
-  message: string
-  detail: Record<string, unknown>
-  durationMs?: number
   createdAt: string
 }
 
@@ -269,28 +251,23 @@ export default function PriceComparePage() {
   const [sessions, setSessions] = useState<PriceSessionSummary[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
   const [tasks, setTasks] = useState<AuditTask[]>([])
-  const [recentTraces, setRecentTraces] = useState<TraceSummary[]>([])
-  const [currentTraceId, setCurrentTraceId] = useState('')
-  const [traceEvents, setTraceEvents] = useState<TraceEvent[]>([])
   const [reviewingId, setReviewingId] = useState<number | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
 
   useEffect(() => {
     void initializeHistory()
-    void refreshSidePanels()
+    void refreshAuditTasks()
   }, [])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages.length, sending])
 
-  async function refreshSidePanels() {
+  async function refreshAuditTasks() {
     try {
-      const [traceData, taskData] = await Promise.all([
-        api.get<{ traces: TraceSummary[] }>('/api/price-compare/traces'),
-        api.get<{ tasks: AuditTask[] }>('/api/price-compare/audit-tasks'),
-      ])
-      setRecentTraces(traceData.traces)
+      const taskData = await api.get<{ tasks: AuditTask[] }>(
+        '/api/price-compare/audit-tasks',
+      )
       setTasks(taskData.tasks)
     } catch (error) {
       toast.error((error as Error).message)
@@ -336,15 +313,6 @@ export default function PriceComparePage() {
       setSessionId(data.session.id)
       setMessages(restored)
       setInput('')
-      const lastTraceId = [...restored]
-        .reverse()
-        .find((message) => message.response?.trace_id)?.response?.trace_id
-      if (lastTraceId) {
-        void loadTrace(lastTraceId)
-      } else {
-        setCurrentTraceId('')
-        setTraceEvents([])
-      }
     } catch (error) {
       toast.error((error as Error).message)
     } finally {
@@ -366,8 +334,6 @@ export default function PriceComparePage() {
     setSessionId(uid('price'))
     setMessages([])
     setInput('')
-    setCurrentTraceId('')
-    setTraceEvents([])
   }
 
   async function removeSession(
@@ -388,21 +354,6 @@ export default function PriceComparePage() {
       }
       toast.success('比价历史对话已删除')
     } catch (error) {
-      toast.error((error as Error).message)
-    }
-  }
-
-  async function loadTrace(traceId: string) {
-    const value = traceId.trim()
-    if (!value) return
-    try {
-      const data = await api.get<{ traceId: string; events: TraceEvent[] }>(
-        `/api/price-compare/trace/${encodeURIComponent(value)}`,
-      )
-      setCurrentTraceId(data.traceId)
-      setTraceEvents(data.events)
-    } catch (error) {
-      setTraceEvents([])
       toast.error((error as Error).message)
     }
   }
@@ -445,9 +396,8 @@ export default function PriceComparePage() {
         ]
       })
       setSending(false)
-      void refreshSidePanels()
+      void refreshAuditTasks()
       void refreshSessions()
-      if (data.trace_id) void loadTrace(data.trace_id)
     } catch (error) {
       const message = (error as Error).message
       setMessages((items) => {
@@ -785,74 +735,6 @@ export default function PriceComparePage() {
           </div>
         </section>
 
-        <section className="price-side-card price-trace-card">
-          <div className="price-side-heading">
-            <div>
-              <span><History size={14} /> TRACE</span>
-              <strong>执行与证据</strong>
-            </div>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => void refreshSidePanels()}
-              aria-label="刷新 Trace"
-            >
-              <RefreshCw size={14} />
-            </button>
-          </div>
-          {currentTraceId && traceEvents.length > 0 ? (
-            <div className="price-trace-events">
-              <div className="price-trace-id-row">
-                <code>{currentTraceId}</code>
-                <span>{traceEvents.length} 步</span>
-              </div>
-              <Link
-                className="price-full-trace-link"
-                to={`/traces?traceId=${encodeURIComponent(currentTraceId)}`}
-              >
-                打开完整 Trace 查询
-              </Link>
-              {traceEvents.map((event, index) => (
-                <article
-                  key={event.id}
-                  className={`price-trace-event ${event.level}`}
-                >
-                  <div>
-                    <i>{index + 1}</i>
-                    <span>
-                      <strong>{event.stage}</strong>
-                      <p>{event.message}</p>
-                    </span>
-                  </div>
-                  <small>
-                    {event.durationMs != null ? `${event.durationMs}ms` : ''}
-                  </small>
-                </article>
-              ))}
-            </div>
-          ) : (
-            <div className="price-trace-list">
-              {recentTraces.slice(0, 8).map((item) => (
-                <button
-                  key={item.traceId}
-                  type="button"
-                  onClick={() => void loadTrace(item.traceId)}
-                >
-                  <div>
-                    <code>{item.traceId}</code>
-                    <span>{item.title}</span>
-                  </div>
-                  <small>{item.eventCount} 步 · {formatTime(item.createdAt)}</small>
-                </button>
-              ))}
-              {!recentTraces.length && (
-                <p className="price-side-empty">
-                  发起一次请求后，这里会保留可回放的执行链路。
-                </p>
-              )}
-            </div>
-          )}
-        </section>
       </aside>
     </div>
   )

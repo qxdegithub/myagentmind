@@ -3,23 +3,19 @@ import {
   KeyboardEvent,
   MouseEvent,
   useEffect,
-  useMemo,
   useRef,
   useState,
 } from 'react'
-import { Link } from 'react-router-dom'
 import {
   Bot,
   CheckCircle2,
   CircleAlert,
-  Database,
   History,
   MessageSquarePlus,
   Send,
   ShieldAlert,
   Square,
   Trash2,
-  Wrench,
 } from 'lucide-react'
 import Markdown from '@/components/Markdown'
 import { useApp } from '@/context/AppContext'
@@ -29,21 +25,6 @@ import type {
   QxAgentResult,
   QxAgentStep,
 } from '@/types'
-
-const intentLabels: Record<string, string> = {
-  general_chat: '普通咨询',
-  order_query: '订单查询',
-  refund_status_query: '退款进度',
-  refund_request: '退款申请',
-  return_request: '退货申请',
-  faq_query: '规则问答',
-  promotion_query: '活动咨询',
-  product_query: '商品查询',
-  low_confidence_query: '低置信兜底',
-  degradation_request: '降级处理',
-  security_request: '安全请求',
-  unknown: '待识别',
-}
 
 const examplePrompts = [
   {
@@ -87,20 +68,8 @@ export default function QxChatPage() {
   const [loading, setLoading] = useState(false)
   const [sessions, setSessions] = useState<QxSessionSummary[]>([])
   const [loadingHistory, setLoadingHistory] = useState(false)
-  const [selectedMessageId, setSelectedMessageId] = useState('')
   const abortRef = useRef<AbortController | null>(null)
   const bottomRef = useRef<HTMLDivElement | null>(null)
-
-  const activeMessage = useMemo(
-    () =>
-      messages.find(
-        (item) =>
-          item.role === 'assistant' && item.id === selectedMessageId,
-      ) ??
-      [...messages].reverse().find((item) => item.role === 'assistant'),
-    [messages, selectedMessageId],
-  )
-  const activeResult = activeMessage?.agentResult
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: loading ? 'auto' : 'smooth' })
@@ -139,11 +108,6 @@ export default function QxChatPage() {
           agentResult: message.agentResult,
           agentSteps: message.agentSteps ?? [],
         })),
-      )
-      setSelectedMessageId(
-        [...data.messages]
-          .reverse()
-          .find((message) => message.role === 'assistant')?.id ?? '',
       )
       setInput('')
     } catch (error) {
@@ -216,7 +180,6 @@ export default function QxChatPage() {
         agentSteps: [],
       },
     ])
-    setSelectedMessageId(aiId)
     setInput('')
     setLoading(true)
     const controller = new AbortController()
@@ -317,7 +280,6 @@ export default function QxChatPage() {
   function newConversation() {
     stop()
     setMessages([])
-    setSelectedMessageId('')
     setInput('')
     setSessionId(uid('qx'))
   }
@@ -474,43 +436,13 @@ export default function QxChatPage() {
           {messages.map((message) => (
             <div
               key={message.id}
-              className={`xz-message ${message.role} ${
-                message.role === 'assistant' && activeMessage?.id === message.id
-                  ? 'selected'
-                  : ''
-              }`}
+              className={`xz-message ${message.role}`}
             >
               <div className="xz-message-avatar">
                 {message.role === 'user' ? '我' : <Bot size={15} />}
               </div>
               <div className="xz-message-content">
-                <div
-                  className={`xz-bubble ${
-                    message.role === 'assistant' ? 'clickable' : ''
-                  }`}
-                  role={message.role === 'assistant' ? 'button' : undefined}
-                  tabIndex={message.role === 'assistant' ? 0 : undefined}
-                  aria-pressed={
-                    message.role === 'assistant'
-                      ? activeMessage?.id === message.id
-                      : undefined
-                  }
-                  onClick={
-                    message.role === 'assistant'
-                      ? () => setSelectedMessageId(message.id)
-                      : undefined
-                  }
-                  onKeyDown={
-                    message.role === 'assistant'
-                      ? (event) => {
-                          if (event.key === 'Enter' || event.key === ' ') {
-                            event.preventDefault()
-                            setSelectedMessageId(message.id)
-                          }
-                        }
-                      : undefined
-                  }
-                >
+                <div className="xz-bubble">
                   {message.content ? (
                     <Markdown content={message.content} />
                   ) : (
@@ -528,6 +460,62 @@ export default function QxChatPage() {
                     ))}
                   </div>
                 )}
+                {message.role === 'assistant' &&
+                  message.agentResult?.clarification?.candidates?.length ? (
+                    <div className="xz-clarification xz-inline-clarification">
+                      <strong>{message.agentResult.clarification.message}</strong>
+                      <div>
+                        {message.agentResult.clarification.candidates.map(
+                          (candidate) => (
+                            <button
+                              key={candidate.value}
+                              type="button"
+                              disabled={loading}
+                              onClick={() => void sendMessage(candidate.value)}
+                            >
+                              {candidate.value} · {candidate.label}
+                            </button>
+                          ),
+                        )}
+                      </div>
+                    </div>
+                  ) : null}
+                {message.role === 'assistant' &&
+                message.agentResult?.needsHumanApproval &&
+                message.agentResult.workflow?.resumeToken ? (
+                  <div className="xz-inline-approval">
+                    <div className="xz-inline-approval-copy">
+                      <ShieldAlert size={15} />
+                      <span>
+                        <strong>需要人工确认</strong>
+                        <small>
+                          {message.agentResult.workflow.workflowType || '售后工作流'}
+                          {message.agentResult.workflow.orderId
+                            ? ` · 订单 ${message.agentResult.workflow.orderId}`
+                            : ''}
+                        </small>
+                      </span>
+                    </div>
+                    <div className="xz-approval-actions">
+                      <button
+                        type="button"
+                        className="btn primary small"
+                        disabled={loading}
+                        onClick={() => void review(message.id, 'approved')}
+                      >
+                        <CheckCircle2 size={13} /> 人工通过
+                      </button>
+                      <button
+                        type="button"
+                        className="btn danger-ghost small"
+                        disabled={loading}
+                        onClick={() => void review(message.id, 'rejected')}
+                      >
+                        拒绝
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </div>
           ))}
@@ -556,120 +544,6 @@ export default function QxChatPage() {
         </form>
       </section>
 
-      <aside className="xz-observer">
-        <div className="xz-observer-heading">
-          <div>
-            <span>Agent Observer</span>
-            <strong>执行与证据</strong>
-          </div>
-        </div>
-        {!activeMessage ? (
-          <div className="xz-observer-empty">
-            <Bot size={28} />
-            <p>发送消息后，这里会展示意图、工具调用、RAG 证据和 Workflow 状态。</p>
-          </div>
-        ) : (
-          <div className="xz-observer-body">
-            <section>
-              <h3><ShieldAlert size={14} /> Agent 判断</h3>
-              <div className="xz-state-grid">
-                <div><span>意图</span><strong>{intentLabels[activeResult?.intent || ''] || activeResult?.intent || '处理中'}</strong></div>
-                <div><span>风险</span><strong>{activeResult?.riskLevel || '—'}</strong></div>
-                <div><span>下一步</span><strong>{activeResult?.nextAction || '—'}</strong></div>
-                <div><span>人工审批</span><strong>{activeResult?.needsHumanApproval ? '需要' : '否'}</strong></div>
-              </div>
-              {activeResult?.traceId && (
-                <Link
-                  className="xz-trace-id"
-                  to={`/traces?traceId=${encodeURIComponent(activeResult.traceId)}`}
-                  title="查看完整 Trace"
-                >
-                  <span>Trace ID</span>
-                  <code>{activeResult.traceId}</code>
-                </Link>
-              )}
-              {activeResult?.clarification && (
-                <div className="xz-clarification">
-                  <strong>{activeResult.clarification.message}</strong>
-                  <div>
-                    {activeResult.clarification.candidates?.map((candidate) => (
-                      <button
-                        key={candidate.value}
-                        onClick={() => void sendMessage(candidate.value)}
-                      >
-                        {candidate.value} · {candidate.label}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-            </section>
-
-            <section>
-              <h3><Wrench size={14} /> 工具调用</h3>
-              {(activeMessage.agentSteps ?? []).map((step) => (
-                <div className="xz-observer-item" key={step.name}>
-                  <strong>{step.name}</strong>
-                  <p>{step.summary}</p>
-                </div>
-              ))}
-              {!activeResult?.toolCalls.length && !(activeMessage.agentSteps?.length) && (
-                <p className="xz-empty-line">本次暂无业务工具调用</p>
-              )}
-            </section>
-
-            {!!activeResult?.citations.length && (
-              <section>
-                <h3><Database size={14} /> RAG 政策依据</h3>
-                {activeResult.citations.map((citation) => (
-                  <details className="xz-citation" key={citation.source}>
-                    <summary>{citation.title}</summary>
-                    <p>{citation.snippet}</p>
-                    <small>{citation.source} · {citation.score}</small>
-                  </details>
-                ))}
-              </section>
-            )}
-
-            {activeResult?.workflow?.workflowId && (
-              <section>
-                <h3><ShieldAlert size={14} /> LangGraph Workflow</h3>
-                <div className="xz-workflow-card">
-                  <strong>{activeResult.workflow.workflowType || '售后工作流'}</strong>
-                  <p>订单 {activeResult.workflow.orderId || '—'}</p>
-                  <small>
-                    {activeResult.workflow.status || activeResult.workflow.pendingAction}
-                    {activeResult.workflow.currentNode ? ` · ${activeResult.workflow.currentNode}` : ''}
-                  </small>
-                  {!!activeResult.workflow.nodeHistory?.length && (
-                    <div className="xz-node-history">
-                      {activeResult.workflow.nodeHistory.map((node) => <span key={node}>{node}</span>)}
-                    </div>
-                  )}
-                  {activeResult.needsHumanApproval && activeResult.workflow.resumeToken && (
-                    <div className="xz-approval-actions">
-                      <button
-                        className="btn primary small"
-                        disabled={loading}
-                        onClick={() => void review(activeMessage.id, 'approved')}
-                      >
-                        <CheckCircle2 size={13} /> 人工通过
-                      </button>
-                      <button
-                        className="btn danger-ghost small"
-                        disabled={loading}
-                        onClick={() => void review(activeMessage.id, 'rejected')}
-                      >
-                        拒绝
-                      </button>
-                    </div>
-                  )}
-                </div>
-              </section>
-            )}
-          </div>
-        )}
-      </aside>
     </div>
   )
 }
